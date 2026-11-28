@@ -105,11 +105,15 @@ light theme that follows your system:
 * **Browse archives** like folders, search them, open a file with a double-click, extract
   everything or just a selection, switch between saved versions, and **Verify** or **Repair**
   with one click.
-* **Right-click menu in Dolphin**, like WinRAR on Windows. A **Lode** submenu offers
+* **Right-click menu in Dolphin.** A **Lode** submenu offers
   *Compress here (.lode)*, *Compress with password…* and *Compress to…* on any files, and
   *Extract here*, *Extract to…*, *Open with Lode* and *Verify archive* on `.lode` files.
   These quick actions run in a small progress window. *Extract here* is smart: an archive with a single
   folder is extracted as that folder, anything else goes into a new folder named after the archive.
+* **Private by design.** With a password, file names, folders, sizes and dates are encrypted
+  together with the contents: without the password nobody can even see the list of files.
+  Turn on *Settings › Privacy › Always protect new archives with a password* to encrypt every
+  new archive, including the ones made with *Compress here* in the right-click menu.
 * **First-run setup wizard** that explains what Lode does and lets you choose your default
   compression, recovery data and whether Lode is added to the app menu and the right-click menu.
   Everything can be changed later in **Settings**.
@@ -163,8 +167,21 @@ cargo install --path crates/lode-cli          # Rust 1.85 or newer
 `lode mount` needs FUSE 3 (`fusermount3`, package `fuse3`). To build without it:
 `cargo install --path crates/lode-cli --no-default-features`.
 
+### What does "Recovery 3 %" mean?
+
+Recovery data is extra information stored in the archive that lets Lode **repair** it if part
+of the file gets damaged later: bad sectors on a disk, a dying USB stick or SD card, or a copy
+that was interrupted. With 3 %, damage to up to about 3 % of the archive can be rebuilt with
+*Repair*; the archive is about 3 % bigger. More is safer but larger: 3 % suits everyday use,
+5–10 % long-term storage, and more for unreliable media. With 0 %, damage is still detected by
+*Verify* but cannot be repaired. Small archives show a slightly higher value (for example
+3.5 %) because some recovery data is always kept as a minimum.
+
 ### Troubleshooting
 
+* **Drag and drop / window icon on Wayland.** The windowing library Lode uses supports dropping
+  files and window icons only on X11, so on a Wayland session Lode runs through XWayland
+  (built into KDE Plasma and GNOME). To force native Wayland anyway: `LODE_WAYLAND=1 lode-gui`.
 * **The window does not open.** Lode draws with the GPU (Vulkan) and falls back to OpenGL, then
   to software rendering automatically, for example when another program uses all GPU memory.
   To force software rendering: `LODE_RENDERER=software lode-gui`.
@@ -307,7 +324,7 @@ Found a security issue? Please see [SECURITY.md](SECURITY.md).
 
 ## Status and versioning
 
-Lode is at **0.2.0**, which adds the desktop app. The on-disk format is **version 1** and
+Lode is at **0.2.1**. Version 0.2 added the desktop app. The on-disk format is **version 1** and
 fully documented. Format changes before 1.0 will remain readable by newer releases or come
 with a migration path. See [CHANGELOG.md](CHANGELOG.md).
 

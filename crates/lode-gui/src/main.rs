@@ -159,6 +159,15 @@ fn main() -> ExitCode {
     }
 }
 
+/// winit supports dropping files onto a window, and setting its icon, only
+/// on X11. On a Wayland session Lode therefore runs through XWayland (always
+/// present on KDE Plasma and GNOME). `LODE_WAYLAND=1` forces native Wayland.
+fn use_x11() -> bool {
+    let wayland_forced = std::env::var("LODE_WAYLAND").is_ok_and(|v| v == "1");
+    let has_x = std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty());
+    has_x && !wayland_forced
+}
+
 fn finish(r: eframe::Result) -> ExitCode {
     match r {
         Ok(()) => ExitCode::SUCCESS,
@@ -182,7 +191,7 @@ fn software_restart() -> Option<ExitCode> {
 
 fn run(launch: Launch, renderer: eframe::Renderer) -> eframe::Result {
     let compact = launch.compact();
-    let (size, min) = if compact { ([520.0, 250.0], [420.0, 220.0]) } else { ([1080.0, 720.0], [780.0, 540.0]) };
+    let (size, min) = if compact { ([520.0, 330.0], [460.0, 300.0]) } else { ([1080.0, 720.0], [780.0, 540.0]) };
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Lode")
         .with_app_id("lode")
@@ -191,7 +200,7 @@ fn run(launch: Launch, renderer: eframe::Renderer) -> eframe::Result {
     if let Some(icon) = window_icon() {
         viewport = viewport.with_icon(icon);
     }
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport,
         renderer,
         centered: true,
@@ -199,6 +208,12 @@ fn run(launch: Launch, renderer: eframe::Renderer) -> eframe::Result {
         system_font_fallback: false,
         ..Default::default()
     };
+    if use_x11() {
+        options.event_loop_builder = Some(Box::new(|builder| {
+            use winit::platform::x11::EventLoopBuilderExtX11;
+            builder.with_x11();
+        }));
+    }
     eframe::run_native("lode", options, Box::new(move |cc| Ok(Box::new(LodeApp::new(cc, launch)))))
 }
 

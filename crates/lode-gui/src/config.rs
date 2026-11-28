@@ -49,6 +49,8 @@ pub struct Config {
     pub mode: ModeChoice,
     /// Recovery data in percent.
     pub recovery_percent: f32,
+    /// Always encrypt new archives (contents and file names).
+    pub encrypt_by_default: bool,
     pub recent: Vec<PathBuf>,
 }
 
@@ -59,6 +61,7 @@ impl Default for Config {
             theme: ThemeChoice::System,
             mode: ModeChoice::Balanced,
             recovery_percent: 3.0,
+            encrypt_by_default: false,
             recent: Vec::new(),
         }
     }

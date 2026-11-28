@@ -4,6 +4,28 @@ All notable changes to Lode are documented here. The project follows
 [Semantic Versioning](https://semver.org/). The on-disk format has its own version
 number, documented in [docs/FORMAT.md](docs/FORMAT.md).
 
+## [0.2.1] - 2026-11-28
+
+### Fixed
+- Dropping files onto the window did not work on Wayland sessions (the cursor showed a "not
+  allowed" sign), and the window had a generic icon when started with `./run.sh`. The
+  windowing library supports both only on X11, so Lode now runs through XWayland by default
+  (`LODE_WAYLAND=1` forces native Wayland).
+- The drop area's text overflowed its border once files were added; it is now drawn
+  precisely centred, as a slim bar when files are listed, and highlights while dragging.
+- Option labels on the Create page are aligned with the top of their row.
+
+### Added
+- **Privacy setting** "Always protect new archives with a password" (Settings, and the setup
+  wizard). Compress here in the right-click menu then asks for a password first.
+- The Create page states clearly that file names, folders, sizes and dates are hidden in
+  encrypted archives; the Encrypted badge explains it on hover.
+- Plain-language explanations of recovery data under each recovery slider and on the
+  archive's Recovery badge.
+
+### Changed
+- Removed the WinRAR comparison from the setup wizard.
+
 ## [0.2.0] - 2026-11-28
 
 ### Added
@@ -51,5 +73,6 @@ First public release. Archive format version 1.
 - **FUSE mount** (`lode mount`), `lode cat`, streaming to stdout, `lode protect`,
   `lode keygen`, `lode info` with archive root hash.
 
+[0.2.1]: https://github.com/narl3yyy-svg/lode/releases/tag/v0.2.1
 [0.2.0]: https://github.com/narl3yyy-svg/lode/releases/tag/v0.2.0
 [0.1.0]: https://github.com/narl3yyy-svg/lode/releases/tag/v0.1.0

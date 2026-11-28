@@ -319,7 +319,7 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
 }
 
 /// Small pill badge.
-pub fn badge(ui: &mut Ui, text: &str, color: Color32) {
+pub fn badge(ui: &mut Ui, text: &str, color: Color32) -> Response {
     egui::Frame::NONE
         .fill(color.linear_multiply(0.15))
         .stroke(Stroke::new(1.0, color.linear_multiply(0.5)))
@@ -327,7 +327,25 @@ pub fn badge(ui: &mut Ui, text: &str, color: Color32) {
         .inner_margin(Margin::symmetric(10, 3))
         .show(ui, |ui| {
             ui.label(RichText::new(text).size(12.5).color(color));
-        });
+        })
+        .response
+}
+
+/// Plain-language explanation of a recovery percentage.
+pub fn recovery_hint(percent: f32) -> String {
+    if percent <= 0.0 {
+        return "Off. Damage to the archive is still detected, but cannot be repaired.".into();
+    }
+    let level = match percent {
+        p if p < 2.0 => "Light protection",
+        p if p < 5.0 => "Recommended for everyday use",
+        p if p < 10.0 => "Strong, good for long-term storage",
+        _ => "Maximum, for unreliable disks, USB sticks or SD cards",
+    };
+    format!(
+        "{level}. If part of the archive gets damaged (bad sectors, a failing drive), Lode can rebuild \
+         up to about {percent:.1} % of it. Uses about {percent:.1} % more space."
+    )
 }
 
 /// Sidebar navigation item.
@@ -365,25 +383,72 @@ pub fn nav_item(ui: &mut Ui, icon: &str, text: &str, selected: bool) -> Response
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Dashed drop zone. Returns the response for click handling.
-pub fn drop_zone(ui: &mut Ui, height: f32, hovering: bool, add: impl FnOnce(&mut Ui)) -> Response {
+/// Dashed drop zone, drawn with exact centering. Large (icon + two lines)
+/// while nothing is added yet, a slim one-line bar afterwards. Highlights
+/// while files are dragged over the window.
+pub fn drop_zone(ui: &mut Ui, compact: bool, hovering: bool) -> Response {
     let p = palette(ui.ctx());
+    let height = if compact { 56.0 } else { 150.0 };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
+    let active = hovering || resp.hovered();
     let painter = ui.painter();
-    let fill = if hovering { p.accent.linear_multiply(0.12) } else { p.input };
+    let fill = if hovering { p.accent.linear_multiply(0.14) } else { p.input };
     painter.rect_filled(rect, CornerRadius::same(12), fill);
-    let color = if hovering { p.accent } else { p.border };
-    // Dashed outline.
-    let pts = [rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom(), rect.left_top()];
+    let color = if active { p.accent } else { p.border };
+    let r = rect.shrink(0.75);
+    let pts = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
     for w in pts.windows(2) {
-        let shapes = egui::Shape::dashed_line(&[w[0], w[1]], Stroke::new(1.5, color), 7.0, 5.0);
-        painter.extend(shapes);
+        painter.extend(egui::Shape::dashed_line(&[w[0], w[1]], Stroke::new(1.5, color), 7.0, 5.0));
     }
-    let mut child = ui.new_child(
-        egui::UiBuilder::new().max_rect(rect.shrink(12.0)).layout(egui::Layout::top_down(egui::Align::Center)),
-    );
-    add(&mut child);
+    let title = if hovering { "Release to add" } else { "Drop files and folders here" };
+    let c = rect.center();
+    if compact {
+        // One line: arrow, title and hint, centred as a group.
+        let f_title = FontId::proportional(14.5);
+        let f_hint = FontId::proportional(12.5);
+        let hint = "or click to choose";
+        let g_title = painter.layout_no_wrap(title.to_string(), f_title, p.text);
+        let g_hint = painter.layout_no_wrap(hint.to_string(), f_hint, p.muted);
+        let arrow_w = 16.0;
+        let gap = 8.0;
+        let total = arrow_w + gap + g_title.size().x + gap + g_hint.size().x;
+        let mut x = c.x - total / 2.0;
+        paint_arrow(painter, egui::pos2(x + arrow_w / 2.0, c.y), 7.0, p.accent);
+        x += arrow_w + gap;
+        let ty = c.y - g_title.size().y / 2.0;
+        let title_w = g_title.size().x;
+        painter.galley(egui::pos2(x, ty), g_title, p.text);
+        x += title_w + gap;
+        let hy = c.y - g_hint.size().y / 2.0;
+        painter.galley(egui::pos2(x, hy), g_hint, p.muted);
+    } else {
+        paint_arrow(painter, egui::pos2(c.x, c.y - 30.0), 11.0, p.accent);
+        painter.text(
+            egui::pos2(c.x, c.y + 4.0),
+            egui::Align2::CENTER_CENTER,
+            title,
+            FontId::proportional(15.5),
+            p.text,
+        );
+        painter.text(
+            egui::pos2(c.x, c.y + 28.0),
+            egui::Align2::CENTER_CENTER,
+            "or click to choose files",
+            FontId::proportional(12.5),
+            p.muted,
+        );
+    }
     resp
+}
+
+/// A downward arrow into a tray, drawn as vector shapes.
+fn paint_arrow(painter: &egui::Painter, c: egui::Pos2, s: f32, color: Color32) {
+    let stroke = Stroke::new(s * 0.24, color);
+    painter.line_segment([c - Vec2::new(0.0, s), c + Vec2::new(0.0, s * 0.45)], stroke);
+    painter.line_segment([c + Vec2::new(-s * 0.55, -s * 0.05), c + Vec2::new(0.0, s * 0.5)], stroke);
+    painter.line_segment([c + Vec2::new(s * 0.55, -s * 0.05), c + Vec2::new(0.0, s * 0.5)], stroke);
+    let y = c.y + s * 0.95;
+    painter.line_segment([egui::pos2(c.x - s * 0.8, y), egui::pos2(c.x + s * 0.8, y)], stroke);
 }
 
 /// Password strength 0..=4 with a label.

@@ -69,8 +69,26 @@ type RetryFn = Box<dyn Fn(&mut LodeApp, &egui::Context, Overwrite)>;
 type Action = Box<dyn FnOnce(&mut LodeApp, &egui::Context)>;
 
 enum Prompt {
-    Password { path: PathBuf, purpose: Purpose, input: Zeroizing<String>, error: Option<String>, pubkey_only: bool },
-    Exists { message: String, retry: RetryFn },
+    /// Choose a password for a new archive (right-click compress while
+    /// "always encrypt" is on).
+    NewPassword {
+        inputs: Vec<PathBuf>,
+        output: PathBuf,
+        pw1: Zeroizing<String>,
+        pw2: Zeroizing<String>,
+        error: Option<String>,
+    },
+    Password {
+        path: PathBuf,
+        purpose: Purpose,
+        input: Zeroizing<String>,
+        error: Option<String>,
+        pubkey_only: bool,
+    },
+    Exists {
+        message: String,
+        retry: RetryFn,
+    },
 }
 
 enum Picked {
@@ -144,6 +162,15 @@ fn apply_theme(ctx: &egui::Context, t: ThemeChoice) {
         ThemeChoice::System => egui::ThemePreference::System,
         ThemeChoice::Light => egui::ThemePreference::Light,
         ThemeChoice::Dark => egui::ThemePreference::Dark,
+    });
+}
+
+/// Left-column label of the options grid, aligned with the top of its row.
+fn grid_label(ui: &mut egui::Ui, text: &str) {
+    ui.vertical(|ui| {
+        ui.set_min_width(96.0);
+        ui.add_space(7.0);
+        ui.add(egui::Label::new(text).extend());
     });
 }
 
@@ -263,7 +290,7 @@ impl LodeApp {
             inputs: Vec::new(),
             output: String::new(),
             output_auto: true,
-            encrypt: false,
+            encrypt: false, // set from the settings below
             pw1: Zeroizing::new(String::new()),
             pw2: Zeroizing::new(String::new()),
             show_pw: false,
@@ -286,6 +313,7 @@ impl LodeApp {
             integration_error: None,
         };
         prune_previews();
+        app.encrypt = app.cfg.encrypt_by_default;
         let ctx = &cc.egui_ctx;
         match launch {
             Launch::Normal => {}
@@ -299,7 +327,7 @@ impl LodeApp {
                     app.queue.push_back(Task::Compress { inputs: files, output });
                 } else {
                     app.add_inputs(files);
-                    app.encrypt = encrypt;
+                    app.encrypt = encrypt || app.cfg.encrypt_by_default;
                 }
             }
             Launch::ExtractHere(files) => {
@@ -344,15 +372,39 @@ impl LodeApp {
     fn start_task(&mut self, ctx: &egui::Context, t: Task) {
         match t {
             Task::Compress { inputs, output } => {
-                let opts = lode::writer::WriteOptions {
-                    codec: lode::codec::CodecSettings { mode: self.cfg.mode.to_mode(), zstd_level: None },
-                    recovery_ppm: self.cfg.recovery_ppm(),
-                    ..Default::default()
-                };
-                self.job = Some(jobs::create(ctx, inputs, output, opts));
+                if self.cfg.encrypt_by_default {
+                    self.prompt = Some(Prompt::NewPassword {
+                        inputs,
+                        output,
+                        pw1: Zeroizing::new(String::new()),
+                        pw2: Zeroizing::new(String::new()),
+                        error: None,
+                    });
+                } else {
+                    self.compress_with(ctx, inputs, output, None);
+                }
             }
             Task::Open(p, purpose) => self.begin_open(ctx, p, purpose),
         }
+    }
+
+    /// Quick compression with the saved defaults.
+    fn compress_with(
+        &mut self,
+        ctx: &egui::Context,
+        inputs: Vec<PathBuf>,
+        output: PathBuf,
+        pw: Option<Zeroizing<Vec<u8>>>,
+    ) {
+        let mut opts = lode::writer::WriteOptions {
+            codec: lode::codec::CodecSettings { mode: self.cfg.mode.to_mode(), zstd_level: None },
+            recovery_ppm: self.cfg.recovery_ppm(),
+            ..Default::default()
+        };
+        if let Some(pw) = pw {
+            opts.passwords.push(pw);
+        }
+        self.job = Some(jobs::create(ctx, inputs, output, opts));
     }
 
     fn begin_open(&mut self, ctx: &egui::Context, path: PathBuf, purpose: Purpose) {
@@ -830,13 +882,7 @@ impl LodeApp {
 
             theme::card(ui, |ui| {
                 let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
-                let zone_h = if self.inputs.is_empty() { 150.0 } else { 84.0 };
-                let resp = theme::drop_zone(ui, zone_h, hovering, |ui| {
-                    ui.add_space(if self.inputs.is_empty() { 26.0 } else { 6.0 });
-                    ui.label(RichText::new("⬇").size(if self.inputs.is_empty() { 30.0 } else { 18.0 }).color(p.accent));
-                    ui.label(RichText::new("Drop files and folders here").strong());
-                    ui.label(RichText::new("or click to choose files").size(12.5).color(p.muted));
-                });
+                let resp = theme::drop_zone(ui, !self.inputs.is_empty(), hovering);
                 if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && self.picker.is_none() {
                     self.picker = Some(pick(
                         || rfd::FileDialog::new().set_title("Add files").pick_files().map(Picked::Add),
@@ -901,7 +947,7 @@ impl LodeApp {
                 theme::h2(ui, "Options");
                 ui.add_space(4.0);
                 egui::Grid::new("opts").num_columns(2).spacing([18.0, 14.0]).show(ui, |ui| {
-                    ui.label("Save as");
+                    grid_label(ui, "Save as");
                     ui.horizontal(|ui| {
                         let w = (ui.available_width() - 110.0).max(200.0);
                         if ui
@@ -933,7 +979,7 @@ impl LodeApp {
                     });
                     ui.end_row();
 
-                    ui.label("Compression");
+                    grid_label(ui, "Compression");
                     ui.vertical(|ui| {
                         theme::segmented(
                             ui,
@@ -948,29 +994,36 @@ impl LodeApp {
                     });
                     ui.end_row();
 
-                    ui.label("Recovery data");
+                    grid_label(ui, "Recovery data");
                     ui.vertical(|ui| {
                         ui.add(egui::Slider::new(&mut self.recovery, 0.0..=20.0).step_by(0.5).suffix(" %"));
-                        theme::muted(
-                            ui,
-                            if self.recovery > 0.0 {
-                                format!("Damage up to about {:.1} % of the archive can be repaired.", self.recovery)
-                            } else {
-                                "No recovery data. Damage can be detected but not repaired.".into()
-                            },
-                        );
+                        theme::muted(ui, theme::recovery_hint(self.recovery));
                     });
                     ui.end_row();
 
-                    ui.label("Encryption");
+                    grid_label(ui, "Encryption");
                     ui.vertical(|ui| {
                         theme::switch_row(
                             ui,
                             &mut self.encrypt,
                             "Protect with a password",
-                            "File names and contents are encrypted.",
+                            "Encrypts the contents and hides the file names.",
                         );
                         if self.encrypt {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("✔").color(p.success));
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "File names, folders, sizes and dates are hidden too: without the password \
+                                             nobody can see what is inside, not even the list of files.",
+                                        )
+                                        .color(p.success)
+                                        .size(12.5),
+                                    )
+                                    .wrap(),
+                                );
+                            });
                             ui.add_space(4.0);
                             let w = 300.0;
                             ui.add(
@@ -1149,16 +1202,24 @@ impl LodeApp {
                     );
                     ui.horizontal(|ui| {
                         if encrypted {
-                            theme::badge(ui, "🔒 Encrypted", p.gold);
+                            theme::badge(ui, "🔑 Encrypted", p.gold).on_hover_text(
+                                "Contents and file names are encrypted. Without the password nobody can see what is \
+                                 inside, not even the file list. You see the names because you unlocked it.",
+                            );
                         }
                         if recovery > 0 {
-                            theme::badge(
-                                ui,
-                                &format!("🛡 Recovery {:.1} %", recovery as f64 * 100.0 / protected.max(1) as f64),
-                                p.accent,
-                            );
+                            let pct = recovery as f64 * 100.0 / protected.max(1) as f64;
+                            theme::badge(ui, &format!("🛡 Recovery {pct:.1} %"), p.accent).on_hover_text(format!(
+                                "Repair data: if part of this archive gets damaged (bad disk sectors, a failing drive, \
+                                 an interrupted copy), Lode can rebuild up to about {pct:.1} % of it with Repair. \
+                                 Higher is safer but makes the archive bigger; around 3 % is recommended. Small \
+                                 archives show a slightly higher value because there is always some minimum."
+                            ));
                         } else {
-                            theme::badge(ui, "No recovery data", p.muted);
+                            theme::badge(ui, "No recovery data", p.muted).on_hover_text(
+                                "Damage is still detected by Verify, but cannot be repaired. Add recovery data with \
+                                 `lode protect`.",
+                            );
                         }
                         if total > stats.unique_bytes {
                             theme::badge(
@@ -1462,6 +1523,23 @@ impl LodeApp {
                         self.cfg.save();
                     }
                 });
+                ui.add(
+                    egui::Label::new(RichText::new(theme::recovery_hint(self.cfg.recovery_percent)).color(p.muted))
+                        .wrap(),
+                );
+            });
+            theme::card(ui, |ui| {
+                theme::h2(ui, "Privacy");
+                if theme::switch_row(
+                    ui,
+                    &mut self.cfg.encrypt_by_default,
+                    "Always protect new archives with a password",
+                    "Every new archive is encrypted, including its file names, so nobody can see what is inside \
+                     without the password. Compress here in the right-click menu asks for the password.",
+                ) {
+                    self.encrypt = self.cfg.encrypt_by_default;
+                    self.cfg.save();
+                }
             });
             theme::card(ui, |ui| {
                 theme::h2(ui, "Desktop integration");
@@ -1678,7 +1756,7 @@ impl LodeApp {
                 let key_file = self.key_file.clone();
                 egui::Modal::new(egui::Id::unique("pw")).show(ctx, |ui| {
                     ui.set_width(420.0);
-                    theme::h2(ui, "🔒 Encrypted archive");
+                    theme::h2(ui, "🔑 Encrypted archive");
                     theme::muted(ui, jobs::file_name(path));
                     ui.add_space(6.0);
                     let mut submit = false;
@@ -1770,6 +1848,73 @@ impl LodeApp {
                             app.pending = Some(purpose);
                             app.job = Some(jobs::open(ctx, path, creds));
                         }));
+                    }
+                });
+            }
+            Some(Prompt::NewPassword { inputs, output, pw1, pw2, error }) => {
+                egui::Modal::new(egui::Id::unique("newpw")).show(ctx, |ui| {
+                    ui.set_width(420.0);
+                    theme::h2(ui, "🔑 Protect with a password");
+                    theme::muted(
+                        ui,
+                        format!("{} · contents and file names will be encrypted", jobs::file_name(output)),
+                    );
+                    ui.add_space(6.0);
+                    let r1 = ui.add(
+                        egui::TextEdit::singleline(&mut **pw1)
+                            .password(true)
+                            .hint_text("Password")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if pw1.is_empty() && pw2.is_empty() && !r1.has_focus() {
+                        r1.request_focus();
+                    }
+                    let r2 = ui.add(
+                        egui::TextEdit::singleline(&mut **pw2)
+                            .password(true)
+                            .hint_text("Repeat password")
+                            .desired_width(f32::INFINITY),
+                    );
+                    theme::strength_bar(ui, pw1);
+                    if let Some(e) = error {
+                        ui.label(RichText::new(e.as_str()).color(p.danger));
+                    }
+                    theme::muted(ui, "There is no way to recover a forgotten password.");
+                    ui.add_space(6.0);
+                    let mut submit = r2.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    #[cfg(feature = "screenshot")]
+                    if let Ok(pw) = std::env::var("LODE_TEST_PASSWORD") {
+                        if pw1.is_empty() {
+                            pw1.push_str(&pw);
+                            pw2.push_str(&pw);
+                            submit = true;
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                        submit |= theme::primary(ui, "Compress", true).clicked();
+                        if theme::secondary(ui, "Cancel").clicked() {
+                            action = Some(Box::new(|app, ctx| {
+                                app.prompt = None;
+                                app.queue.clear();
+                                if app.compact {
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
+                            }));
+                        }
+                    });
+                    if submit {
+                        if pw1.is_empty() {
+                            *error = Some("Enter a password.".into());
+                        } else if **pw1 != **pw2 {
+                            *error = Some("The passwords do not match.".into());
+                        } else {
+                            let pw = Zeroizing::new(pw1.as_bytes().to_vec());
+                            let (inputs, output) = (inputs.clone(), output.clone());
+                            action = Some(Box::new(move |app, ctx| {
+                                app.prompt = None;
+                                app.compress_with(ctx, inputs, output, Some(pw));
+                            }));
+                        }
                     }
                 });
             }

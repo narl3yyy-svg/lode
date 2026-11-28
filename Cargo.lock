@@ -2326,7 +2326,7 @@ dependencies = [
 
 [[package]]
 name = "lode-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -2340,7 +2340,7 @@ dependencies = [
 
 [[package]]
 name = "lode-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "argon2",
  "blake3",
@@ -2360,7 +2360,7 @@ dependencies = [
 
 [[package]]
 name = "lode-gui"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "eframe",
  "egui",
@@ -2371,6 +2371,7 @@ dependencies = [
  "rfd",
  "serde",
  "toml",
+ "winit",
  "zeroize",
 ]
 

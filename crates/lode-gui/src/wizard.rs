@@ -14,11 +14,19 @@ pub struct Wizard {
     recovery: f32,
     desktop: bool,
     context_menu: bool,
+    encrypt: bool,
 }
 
 impl Wizard {
     pub fn new(cfg: &Config) -> Self {
-        Self { step: 0, mode: cfg.mode, recovery: cfg.recovery_percent, desktop: true, context_menu: true }
+        Self {
+            step: 0,
+            mode: cfg.mode,
+            recovery: cfg.recovery_percent,
+            desktop: true,
+            context_menu: true,
+            encrypt: cfg.encrypt_by_default,
+        }
     }
 
     #[cfg(feature = "screenshot")]
@@ -98,6 +106,7 @@ impl Wizard {
     fn apply(&self, cfg: &mut Config) -> Result<(), String> {
         cfg.mode = self.mode;
         cfg.recovery_percent = self.recovery;
+        cfg.encrypt_by_default = self.encrypt;
         cfg.wizard_done = true;
         cfg.save();
         let exe = integrate::current_exe();
@@ -136,7 +145,7 @@ impl Wizard {
                 "Copies of files and unchanged data in later backups cost almost nothing.",
             ),
             ("🛡", "Repairs itself", "Built-in recovery data rebuilds archives damaged by disk errors."),
-            ("🔒", "Private by design", "Passwords encrypt contents and file names, and any tampering is detected."),
+            ("🔑", "Private by design", "Passwords encrypt contents and file names, and any tampering is detected."),
         ] {
             feature(ui, icon, title, text);
         }
@@ -152,7 +161,7 @@ impl Wizard {
             ("✨", "Picks the best compressor for each kind of data", "Text, programs, pictures and already-compressed files are each handled differently. Lode tests and chooses automatically."),
             ("♻", "Deduplication", "Files are split into pieces by content. A piece Lode has already stored is never stored twice."),
             ("🛡", "Recovery data", "A few percent of extra data lets Lode rebuild damaged parts. Use Verify and Repair any time."),
-            ("🔒", "Encryption", "XChaCha20-Poly1305 with Argon2id password hashing. Without the password, nobody can see even the file names."),
+            ("🔑", "Encryption", "XChaCha20-Poly1305 with Argon2id password hashing. Without the password, nobody can see even the file names."),
             ("🕘", "Versions", "Add newer copies of a folder to the same archive. Only changes are stored, and every version can be restored."),
         ] {
             feature(ui, icon, title, text);
@@ -176,16 +185,16 @@ impl Wizard {
         ui.add_space(16.0);
         theme::h2(ui, "Recovery data");
         ui.add(egui::Slider::new(&mut self.recovery, 0.0..=20.0).step_by(0.5).suffix(" %"));
-        theme::muted(
+        ui.add(
+            egui::Label::new(RichText::new(theme::recovery_hint(self.recovery)).color(palette(ui.ctx()).muted)).wrap(),
+        );
+        ui.add_space(16.0);
+        theme::h2(ui, "Privacy");
+        theme::switch_row(
             ui,
-            if self.recovery > 0.0 {
-                format!(
-                    "Archives grow by about {:.1} %, and damage of that size can be repaired. 3 % is a good balance.",
-                    self.recovery
-                )
-            } else {
-                "Without recovery data, damage is still detected but cannot be repaired.".into()
-            },
+            &mut self.encrypt,
+            "Always protect new archives with a password",
+            "Hides contents and file names. Lode asks for a password when you compress.",
         );
     }
 
@@ -205,7 +214,7 @@ impl Wizard {
             ui,
             &mut self.context_menu,
             "Add Lode to the right-click menu",
-            "Compress and extract straight from Dolphin, like WinRAR on Windows.",
+            "Compress and extract straight from Dolphin.",
         );
         if self.context_menu {
             ui.add_space(10.0);
