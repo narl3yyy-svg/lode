@@ -1,0 +1,565 @@
+//! Safe extraction.
+//!
+//! Archive paths are untrusted. Every entry is created relative to an open
+//! directory descriptor of the destination, walking each path component with
+//! `openat(O_NOFOLLOW | O_DIRECTORY)`. Absolute paths, `.` and `..` components
+//! and NUL bytes are rejected, and existing symlinks are never followed, so an
+//! archive cannot write outside the destination (no "zip slip", no symlink
+//! tricks). Files are created with `O_EXCL` unless overwriting was requested.
+//!
+//! Metadata is applied in the order that preserves it: content, owner,
+//! permissions, extended attributes (ACLs, SELinux, capabilities), then
+//! timestamps. Directory metadata is applied last, deepest first, so
+//! read-only directories can still be populated.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver};
+use std::sync::Arc;
+
+use rayon::prelude::*;
+
+use crate::catalog::{Entry, Kind, Segment};
+use crate::error::{Error, IoContext, Result};
+use crate::reader::{Archive, Block};
+use crate::sys::{self, NameCache};
+use crate::writer::Progress;
+
+/// What to do when a destination path already exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Overwrite {
+    /// Stop with an error (default).
+    #[default]
+    Never,
+    /// Leave the existing file alone.
+    Skip,
+    /// Replace files, links and empty directories.
+    Replace,
+}
+
+#[derive(Clone, Default)]
+pub struct ExtractOptions {
+    pub overwrite: Overwrite,
+    /// Restore owners. `None`: only when running as root.
+    pub same_owner: Option<bool>,
+    pub xattrs: bool,
+    pub threads: usize,
+    /// Continue past damaged files (missing data is left as zeros and
+    /// reported) instead of stopping at the first error. Used by salvage.
+    pub keep_going: bool,
+    pub progress: Option<Arc<Progress>>,
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+impl ExtractOptions {
+    pub fn new() -> Self {
+        Self { xattrs: true, ..Default::default() }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ExtractReport {
+    pub files: u64,
+    pub dirs: u64,
+    pub links: u64,
+    pub others: u64,
+    pub skipped: u64,
+    pub bytes: u64,
+    /// Files restored with missing content (only with `keep_going`).
+    pub damaged: u64,
+    pub warnings: Vec<String>,
+}
+
+/// Split and validate an archive path.
+pub fn safe_components(path: &[u8]) -> Result<Vec<&[u8]>> {
+    let bad = || Error::UnsafePath(String::from_utf8_lossy(path).into_owned());
+    if path.is_empty() || path.contains(&0) {
+        return Err(bad());
+    }
+    let comps: Vec<&[u8]> = path.split(|&b| b == b'/').collect();
+    if comps.iter().any(|c| c.is_empty() || *c == b"." || *c == b"..") {
+        return Err(bad());
+    }
+    Ok(comps)
+}
+
+struct Prefetch {
+    rx: Option<Receiver<(u64, Result<Arc<Block>>)>>,
+}
+
+impl Prefetch {
+    fn start(archive: Arc<Archive>, order: Vec<u64>, window: usize) -> Self {
+        let window = window.max(1);
+        let (tx, rx) = sync_channel(window);
+        std::thread::spawn(move || {
+            for w in order.chunks(window) {
+                let res: Vec<_> = w.par_iter().map(|&s| (s, archive.load_block(s).map(Arc::new))).collect();
+                for r in res {
+                    if tx.send(r).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        Self { rx: Some(rx) }
+    }
+
+    fn get(&mut self, archive: &Archive, seq: u64) -> Result<Arc<Block>> {
+        if let Some(b) = archive.cached(seq) {
+            return Ok(b);
+        }
+        while let Some(rx) = &self.rx {
+            match rx.recv() {
+                Ok((s, r)) => {
+                    if s == seq {
+                        let b = r?;
+                        archive.cache_block(s, Arc::clone(&b));
+                        return Ok(b);
+                    }
+                    if let Ok(b) = r {
+                        archive.cache_block(s, b);
+                    }
+                }
+                Err(_) => self.rx = None,
+            }
+        }
+        archive.block(seq)
+    }
+}
+
+struct Ctx<'a> {
+    root: OwnedFd,
+    dirs: HashMap<Vec<u8>, OwnedFd>,
+    opts: &'a ExtractOptions,
+    owner: bool,
+    names: NameCache,
+    report: ExtractReport,
+    xattr_warned: bool,
+    damaged: u64,
+    damaged_paths: std::collections::HashSet<Vec<u8>>,
+}
+
+const O_FILE: libc::c_int = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW;
+
+impl Ctx<'_> {
+    /// Open (creating as needed) the directory holding `comps[..n]`.
+    fn parent(&mut self, comps: &[&[u8]]) -> Result<BorrowedFd<'_>> {
+        let key = comps.join(&b'/');
+        if !self.dirs.contains_key(&key) {
+            if self.dirs.len() > 512 {
+                self.dirs.clear();
+            }
+            let mut cur: Option<OwnedFd> = None;
+            for c in comps {
+                let base = cur.as_ref().map(|f| f.as_fd()).unwrap_or(self.root.as_fd());
+                let fd = match sys::open_dir_at(base, c) {
+                    Ok(fd) => fd,
+                    Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+                        match sys::mkdirat(base, c, 0o755) {
+                            Ok(()) => {}
+                            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {}
+                            Err(e) => return Err(Error::path(String::from_utf8_lossy(&key).into_owned(), e)),
+                        }
+                        sys::open_dir_at(base, c)
+                            .map_err(|e| Error::path(String::from_utf8_lossy(&key).into_owned(), e))?
+                    }
+                    Err(e) if e.raw_os_error() == Some(libc::ELOOP) || e.raw_os_error() == Some(libc::ENOTDIR) => {
+                        return Err(Error::UnsafePath(format!(
+                            "{}: a path component is a symlink or not a directory",
+                            String::from_utf8_lossy(&key)
+                        )))
+                    }
+                    Err(e) => return Err(Error::path(String::from_utf8_lossy(&key).into_owned(), e)),
+                };
+                cur = Some(fd);
+            }
+            match cur {
+                Some(fd) => {
+                    self.dirs.insert(key.clone(), fd);
+                }
+                None => return Ok(self.root.as_fd()),
+            }
+        }
+        Ok(self.dirs[&key].as_fd())
+    }
+
+    /// Handle an existing destination. Returns false to skip the entry.
+    fn make_room(&mut self, comps: &[&[u8]], name: &[u8], display: &[u8], want_dir: bool) -> Result<bool> {
+        let policy = self.opts.overwrite;
+        let parent = self.parent(comps)?;
+        let Some(mode) = sys::lstat_mode_at(parent, name).at(String::from_utf8_lossy(display).into_owned())? else {
+            return Ok(true);
+        };
+        let is_dir = mode & libc::S_IFMT == libc::S_IFDIR;
+        if want_dir && is_dir {
+            return Ok(true);
+        }
+        match policy {
+            Overwrite::Never => Err(Error::AlreadyExists(String::from_utf8_lossy(display).into_owned().into())),
+            Overwrite::Skip => {
+                self.report.skipped += 1;
+                Ok(false)
+            }
+            Overwrite::Replace => {
+                sys::unlinkat(parent, name, is_dir)
+                    .map_err(|e| Error::path(String::from_utf8_lossy(display).into_owned(), e))?;
+                self.dirs.clear(); // a cached directory may have been replaced
+                Ok(true)
+            }
+        }
+    }
+
+    fn ids(&mut self, e: &Entry) -> (u32, u32) {
+        let uid = self.names.uid_of(&e.user).unwrap_or(e.uid);
+        let gid = self.names.gid_of(&e.group).unwrap_or(e.gid);
+        (uid, gid)
+    }
+
+    fn warn(&mut self, msg: String) {
+        if self.report.warnings.len() < 1000 {
+            self.report.warnings.push(msg);
+        }
+    }
+
+    fn apply_fd_meta(&mut self, fd: BorrowedFd<'_>, e: &Entry) {
+        let p = e.path_lossy();
+        if self.owner {
+            let (u, g) = self.ids(e);
+            if let Err(err) = sys::fchown(fd, u, g) {
+                self.warn(format!("{p}: cannot set owner: {err}"));
+            }
+        }
+        if let Err(err) = sys::fchmod(fd, e.mode) {
+            self.warn(format!("{p}: cannot set permissions: {err}"));
+        }
+        if self.opts.xattrs {
+            for (k, v) in &e.xattrs {
+                if let Err(err) = sys::set_xattr_fd(fd, k, v) {
+                    if !self.xattr_warned {
+                        self.xattr_warned = true;
+                        self.warn(format!(
+                            "{p}: cannot restore extended attribute {} ({err}); further xattr errors are not shown",
+                            String::from_utf8_lossy(k)
+                        ));
+                    }
+                }
+            }
+        }
+        if let Err(err) = sys::futimens(fd, (e.atime.sec, e.atime.nsec), (e.mtime.sec, e.mtime.nsec)) {
+            self.warn(format!("{p}: cannot set times: {err}"));
+        }
+    }
+
+    fn write_file(&mut self, e: &Entry, archive: &Archive, pf: &mut Prefetch) -> Result<()> {
+        let comps = safe_components(&e.path)?;
+        let (name, dirs) = comps.split_last().expect("non-empty");
+        if !self.make_room(dirs, name, &e.path, false)? {
+            return Ok(());
+        }
+        let parent = self.parent(dirs)?;
+        let fd = sys::openat(parent, name, O_FILE, 0o600).at(e.path_lossy())?;
+        let file = File::from(fd);
+        let mut off = 0u64;
+        let mut missing = 0u64;
+        let mut first_err: Option<String> = None;
+        for s in &e.segments {
+            match s {
+                Segment::Chunk(r) => {
+                    let got = pf.get(archive, r.block).and_then(|b| {
+                        b.chunk(r.idx, r.len)?;
+                        Ok(b)
+                    });
+                    match got {
+                        Ok(b) => {
+                            let data = b.chunk(r.idx, r.len)?;
+                            file.write_all_at(data, off).at(e.path_lossy())?;
+                            if let Some(p) = &self.opts.progress {
+                                p.bytes_written.fetch_add(data.len() as u64, Ordering::Relaxed);
+                            }
+                        }
+                        Err(err) if self.opts.keep_going => {
+                            missing += u64::from(r.len);
+                            first_err.get_or_insert(err.to_string());
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                Segment::Hole(_) => {}
+            }
+            off += s.len();
+        }
+        sys::ftruncate(file.as_fd(), e.size).at(e.path_lossy())?;
+        self.apply_fd_meta(file.as_fd(), e);
+        if missing > 0 {
+            self.damaged += 1;
+            self.damaged_paths.insert(e.path.clone());
+            self.warn(format!(
+                "{}: DAMAGED, {missing} of {} bytes could not be recovered and are zero-filled ({})",
+                e.path_lossy(),
+                e.size,
+                first_err.unwrap_or_default()
+            ));
+        }
+        self.report.files += 1;
+        self.report.bytes += e.size;
+        Ok(())
+    }
+
+    fn make_dir(&mut self, e: &Entry) -> Result<()> {
+        let comps = safe_components(&e.path)?;
+        let (name, dirs) = comps.split_last().expect("non-empty");
+        if !self.make_room(dirs, name, &e.path, true)? {
+            return Ok(());
+        }
+        let parent = self.parent(dirs)?;
+        match sys::mkdirat(parent, name, 0o700) {
+            Ok(()) => {}
+            Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {}
+            Err(err) => return Err(Error::path(e.path_lossy(), err)),
+        }
+        self.report.dirs += 1;
+        Ok(())
+    }
+
+    fn finish_dir(&mut self, e: &Entry) -> Result<()> {
+        let comps = safe_components(&e.path)?;
+        let fd = {
+            let (name, dirs) = comps.split_last().expect("non-empty");
+            let parent = self.parent(dirs)?;
+            sys::open_dir_at(parent, name).at(e.path_lossy())?
+        };
+        self.apply_fd_meta(fd.as_fd(), e);
+        Ok(())
+    }
+
+    fn make_symlink(&mut self, e: &Entry) -> Result<()> {
+        let comps = safe_components(&e.path)?;
+        let (name, dirs) = comps.split_last().expect("non-empty");
+        if !self.make_room(dirs, name, &e.path, false)? {
+            return Ok(());
+        }
+        let parent_raw;
+        {
+            let parent = self.parent(dirs)?;
+            parent_raw = parent.as_raw_fd();
+            sys::symlinkat(&e.link_target, parent, name).at(e.path_lossy())?;
+        }
+        let owner = self.owner.then(|| self.ids(e));
+        let want_xattrs = self.opts.xattrs;
+        let parent = self.parent(dirs)?;
+        let mut warns = Vec::new();
+        if let Some((u, g)) = owner {
+            if let Err(err) = sys::lchownat(parent, name, u, g) {
+                warns.push(format!("{}: cannot set owner: {err}", e.path_lossy()));
+            }
+        }
+        if want_xattrs && !e.xattrs.is_empty() {
+            let p = sys::proc_path(parent_raw, name);
+            for (k, v) in &e.xattrs {
+                let _ = xattr::set(&p, std::ffi::OsStr::from_bytes(k), v);
+            }
+        }
+        if let Err(err) = sys::lutimensat(parent, name, (e.atime.sec, e.atime.nsec), (e.mtime.sec, e.mtime.nsec)) {
+            warns.push(format!("{}: cannot set times: {err}", e.path_lossy()));
+        }
+        for w in warns {
+            self.warn(w);
+        }
+        self.report.links += 1;
+        Ok(())
+    }
+
+    fn make_special(&mut self, e: &Entry) -> Result<()> {
+        let comps = safe_components(&e.path)?;
+        let (name, dirs) = comps.split_last().expect("non-empty");
+        if !self.make_room(dirs, name, &e.path, false)? {
+            return Ok(());
+        }
+        let ftype = match e.kind() {
+            Kind::CharDevice => libc::S_IFCHR,
+            Kind::BlockDevice => libc::S_IFBLK,
+            _ => libc::S_IFIFO,
+        };
+        let parent = self.parent(dirs)?;
+        if let Err(err) = sys::mknodat(parent, name, ftype | (e.mode & 0o777), e.rdev) {
+            self.warn(format!("{}: cannot create special file: {err}", e.path_lossy()));
+            return Ok(());
+        }
+        let owner = self.owner.then(|| self.ids(e));
+        let parent = self.parent(dirs)?;
+        if let Some((u, g)) = owner {
+            let _ = sys::lchownat(parent, name, u, g);
+        }
+        let _ = sys::fchmodat(parent, name, e.mode);
+        let _ = sys::lutimensat(parent, name, (e.atime.sec, e.atime.nsec), (e.mtime.sec, e.mtime.nsec));
+        self.report.others += 1;
+        Ok(())
+    }
+
+    fn make_hardlink(
+        &mut self,
+        e: &Entry,
+        target: &Entry,
+        extracted: bool,
+        archive: &Archive,
+        pf: &mut Prefetch,
+    ) -> Result<()> {
+        if !extracted {
+            // Target was not extracted: restore the content as a regular file.
+            let mut copy = target.clone();
+            copy.path = e.path.clone();
+            return self.write_file(&copy, archive, pf);
+        }
+        let comps = safe_components(&e.path)?;
+        let (name, dirs) = comps.split_last().expect("non-empty");
+        if !self.make_room(dirs, name, &e.path, false)? {
+            return Ok(());
+        }
+        let tcomps = safe_components(&target.path)?;
+        let (tname, tdirs) = tcomps.split_last().expect("non-empty");
+        let tparent = self.parent(tdirs)?.try_clone_to_owned()?;
+        let parent = self.parent(dirs)?;
+        sys::linkat(tparent.as_fd(), tname, parent, name).at(e.path_lossy())?;
+        self.report.links += 1;
+        if self.damaged_paths.contains(&target.path) {
+            self.damaged += 1;
+            self.warn(format!("{}: DAMAGED, hard link to damaged file {}", e.path_lossy(), target.path_lossy()));
+        }
+        Ok(())
+    }
+}
+
+/// Extract `entries` (normally from [`Archive::view`]) into `dest`.
+/// `all` is the full view, used to resolve hard links whose target was not
+/// selected.
+pub fn extract(
+    archive: &Arc<Archive>,
+    entries: &[Entry],
+    all: &[Entry],
+    dest: &Path,
+    opts: &ExtractOptions,
+) -> Result<ExtractReport> {
+    std::fs::create_dir_all(dest).at(dest)?;
+    let root = sys::open_dir(dest).at(dest)?;
+    let threads = if opts.threads == 0 {
+        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+    } else {
+        opts.threads
+    };
+    for e in entries {
+        safe_components(&e.path)?;
+    }
+    let mut ctx = Ctx {
+        root,
+        dirs: HashMap::new(),
+        opts,
+        owner: opts.same_owner.unwrap_or_else(sys::is_root),
+        names: NameCache::default(),
+        report: ExtractReport::default(),
+        xattr_warned: false,
+        damaged: 0,
+        damaged_paths: Default::default(),
+    };
+    let order = Archive::block_order(entries);
+    let mut pf = Prefetch::start(Arc::clone(archive), order, threads);
+    let cancelled = || opts.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed));
+
+    // Pass 1: directories, files, symlinks and special files in archive order.
+    let mut dirs = Vec::new();
+    let mut links = Vec::new();
+    let mut done_files: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
+    for e in entries {
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let r = match e.kind() {
+            Kind::Dir => {
+                dirs.push(e);
+                ctx.make_dir(e)
+            }
+            Kind::File => {
+                let before = ctx.report.files;
+                let r = ctx.write_file(e, archive, &mut pf);
+                if ctx.report.files > before {
+                    done_files.insert(&e.path);
+                }
+                r
+            }
+            Kind::Symlink => ctx.make_symlink(e),
+            Kind::Hardlink => {
+                links.push(e);
+                Ok(())
+            }
+            Kind::CharDevice | Kind::BlockDevice | Kind::Fifo => ctx.make_special(e),
+            Kind::Whiteout => Ok(()),
+        };
+        if let Err(err) = r {
+            if !opts.keep_going || matches!(err, Error::AlreadyExists(_)) {
+                return Err(err);
+            }
+            ctx.warn(format!("{}: {err}", e.path_lossy()));
+        }
+        if let Some(p) = &opts.progress {
+            p.files_done.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    // Pass 2: hard links (their targets now exist).
+    if !links.is_empty() {
+        let by_path: HashMap<&[u8], &Entry> = all.iter().map(|e| (e.path.as_slice(), e)).collect();
+        for e in links {
+            match by_path.get(e.link_target.as_slice()) {
+                Some(t) if t.kind() == Kind::File => {
+                    let extracted = done_files.contains(t.path.as_slice());
+                    if let Err(err) = ctx.make_hardlink(e, t, extracted, archive, &mut pf) {
+                        if !opts.keep_going {
+                            return Err(err);
+                        }
+                        ctx.warn(format!("{}: {err}", e.path_lossy()));
+                    }
+                }
+                _ => ctx.warn(format!(
+                    "{}: hard link target {} is not in the archive",
+                    e.path_lossy(),
+                    String::from_utf8_lossy(&e.link_target)
+                )),
+            }
+        }
+    }
+    // Pass 3: directory metadata, deepest first.
+    dirs.sort_by_key(|e| std::cmp::Reverse(e.path.iter().filter(|&&b| b == b'/').count()));
+    for e in dirs {
+        if let Err(err) = ctx.finish_dir(e) {
+            ctx.warn(format!("{}: {err}", e.path_lossy()));
+        }
+    }
+    ctx.report.damaged = ctx.damaged;
+    Ok(ctx.report)
+}
+
+/// Stream one file's contents to a writer.
+pub fn cat(archive: &Archive, e: &Entry, out: &mut dyn io::Write) -> Result<()> {
+    match e.kind() {
+        Kind::File => archive.copy_contents(e, out),
+        _ => Err(Error::InvalidArgument(format!("{} is not a regular file", e.path_lossy()))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_unsafe_paths() {
+        for p in [&b""[..], b"/etc/passwd", b"a/../b", b"..", b"a//b", b"./a", b"a/", b"a\0b"] {
+            assert!(safe_components(p).is_err(), "{:?}", String::from_utf8_lossy(p));
+        }
+        assert_eq!(safe_components(b"a/b c/d.txt").unwrap(), vec![&b"a"[..], b"b c", b"d.txt"]);
+        assert!(safe_components(b"...").is_ok());
+    }
+}

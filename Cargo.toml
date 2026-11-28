@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = ["crates/lode-core", "crates/lode-cli"]
+exclude = ["fuzz"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/narl3yyy-svg/lode"
+authors = ["narl3yyy-svg"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[profile.test]
+opt-level = 2

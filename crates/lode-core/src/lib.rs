@@ -1,0 +1,34 @@
+//! # Lode
+//!
+//! A deduplicating, self-healing, encrypted archive format and toolkit for
+//! Linux. See the repository README for an overview and `docs/FORMAT.md` for
+//! the on-disk specification.
+//!
+//! The main entry points are:
+//!
+//! * [`writer::create`] and [`writer::append`] to build archives,
+//! * [`reader::Archive`] to open and read them,
+//! * [`extract::extract`] to restore files safely,
+//! * [`verify::verify`], [`recovery::check`] and [`verify::salvage`] for
+//!   integrity checking and repair.
+
+pub mod bytes;
+pub mod catalog;
+pub mod chunker;
+pub mod classify;
+pub mod codec;
+pub mod crypto;
+pub mod error;
+pub mod extract;
+pub mod format;
+pub mod reader;
+pub mod recovery;
+pub mod scan;
+mod sys;
+pub mod verify;
+pub mod writer;
+
+pub use error::{Error, Result};
+
+/// Version of this library.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
