@@ -13,57 +13,20 @@ pub enum ThemeChoice {
     Dark,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum ModeChoice {
-    Fast,
-    #[default]
-    Balanced,
-    Smallest,
-}
-
-impl ModeChoice {
-    pub fn to_mode(self) -> lode::codec::Mode {
-        match self {
-            ModeChoice::Fast => lode::codec::Mode::Fast,
-            ModeChoice::Balanced => lode::codec::Mode::Balanced,
-            ModeChoice::Smallest => lode::codec::Mode::Smallest,
-        }
-    }
-
-    pub fn describe(self) -> &'static str {
-        match self {
-            ModeChoice::Fast => "Near disk speed. Good for large files you archive often.",
-            ModeChoice::Balanced => "Strong compression at zstd speed. The right choice almost always.",
-            ModeChoice::Smallest => "Maximum compression with context mixing. Slow to create and to extract.",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     /// The first-run wizard has been completed.
     pub wizard_done: bool,
     pub theme: ThemeChoice,
-    pub mode: ModeChoice,
     /// Recovery data in percent.
     pub recovery_percent: f32,
-    /// Always encrypt new archives (contents and file names).
-    pub encrypt_by_default: bool,
     pub recent: Vec<PathBuf>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self {
-            wizard_done: false,
-            theme: ThemeChoice::System,
-            mode: ModeChoice::Balanced,
-            recovery_percent: 3.0,
-            encrypt_by_default: false,
-            recent: Vec::new(),
-        }
+        Self { wizard_done: false, theme: ThemeChoice::System, recovery_percent: 3.0, recent: Vec::new() }
     }
 }
 
@@ -113,6 +76,12 @@ impl Config {
         self.save();
     }
 
+    /// Lode always uses Balanced compression in the desktop app: strong
+    /// compression at zstd speed, with fast extraction.
+    pub fn codec() -> lode::codec::CodecSettings {
+        lode::codec::CodecSettings { mode: lode::codec::Mode::Balanced, zstd_level: None }
+    }
+
     pub fn recovery_ppm(&self) -> u32 {
         (self.recovery_percent.clamp(0.0, 50.0) * 10_000.0).round() as u32
     }
@@ -124,10 +93,14 @@ mod tests {
 
     #[test]
     fn roundtrip_and_defaults() {
-        let c = Config { wizard_done: true, mode: ModeChoice::Smallest, ..Default::default() };
+        let c = Config { wizard_done: true, recovery_percent: 7.5, ..Default::default() };
         let s = toml::to_string_pretty(&c).unwrap();
         let d: Config = toml::from_str(&s).unwrap();
-        assert!(d.wizard_done && d.mode == ModeChoice::Smallest);
+        assert!(d.wizard_done && d.recovery_percent == 7.5);
+        // Settings files from older versions (with a compression mode) still load.
+        let old: Config =
+            toml::from_str("mode = \"smallest\"\nencrypt_by_default = true\nwizard_done = true\n").unwrap();
+        assert!(old.wizard_done);
         // Unknown or missing keys fall back to defaults.
         let d: Config = toml::from_str("theme = \"dark\"\n").unwrap();
         assert_eq!(d.theme, ThemeChoice::Dark);

@@ -12,6 +12,7 @@
 
 mod app;
 mod config;
+mod filedialog;
 mod integrate;
 mod jobs;
 mod theme;
@@ -191,7 +192,14 @@ fn software_restart() -> Option<ExitCode> {
 
 fn run(launch: Launch, renderer: eframe::Renderer) -> eframe::Result {
     let compact = launch.compact();
-    let (size, min) = if compact { ([520.0, 330.0], [460.0, 300.0]) } else { ([1080.0, 720.0], [780.0, 540.0]) };
+    let (size, min) = if matches!(launch, Launch::ExtractTo(_)) {
+        // Starts with the folder chooser, then shrinks to the progress window.
+        ([900.0, 600.0], [460.0, 300.0])
+    } else if compact {
+        ([520.0, 330.0], [460.0, 300.0])
+    } else {
+        ([1080.0, 720.0], [780.0, 540.0])
+    };
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Lode")
         .with_app_id("lode")

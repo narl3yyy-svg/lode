@@ -201,9 +201,20 @@ pub fn encode_block(raw: &[u8], lens: &[u32], class: Class, cfg: CodecSettings) 
     let parts = sample(raw);
     let sample_len: usize = parts.iter().map(|p| p.len()).sum();
 
-    // Incompressible data: probe once and store if it will not shrink.
+    // Already-compressed data (photos, video, game packs, archives): probe
+    // once. If even a fast pass cannot save 0.5 % it is stored as is; if it
+    // saves only a little, a cheap fast level gets that last bit without
+    // spending the time a strong level would waste on it.
     let probe = sampled_size(&parts, Filter::None, zsize(1));
-    if probe as f64 > sample_len as f64 * 0.98 {
+    let ratio = probe as f64 / sample_len.max(1) as f64;
+    if ratio > 0.995 {
+        return Ok(Encoded { codec: Codec::Store, filter: Filter::None, data: raw.to_vec() });
+    }
+    if ratio > 0.97 {
+        let data = zstd_compress(raw, level.min(3))?;
+        if data.len() < raw.len() {
+            return Ok(Encoded { codec: Codec::Zstd { level: level.min(3) }, filter: Filter::None, data });
+        }
         return Ok(Encoded { codec: Codec::Store, filter: Filter::None, data: raw.to_vec() });
     }
 

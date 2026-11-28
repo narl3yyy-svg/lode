@@ -2,7 +2,7 @@
 
 use eframe::egui::{self, Align, CornerRadius, Layout, Margin, RichText, Stroke, Vec2};
 
-use crate::config::{Config, ModeChoice};
+use crate::config::Config;
 use crate::integrate;
 use crate::theme::{self, palette};
 
@@ -10,23 +10,14 @@ const STEPS: usize = 5;
 
 pub struct Wizard {
     step: usize,
-    mode: ModeChoice,
     recovery: f32,
     desktop: bool,
     context_menu: bool,
-    encrypt: bool,
 }
 
 impl Wizard {
     pub fn new(cfg: &Config) -> Self {
-        Self {
-            step: 0,
-            mode: cfg.mode,
-            recovery: cfg.recovery_percent,
-            desktop: true,
-            context_menu: true,
-            encrypt: cfg.encrypt_by_default,
-        }
+        Self { step: 0, recovery: cfg.recovery_percent, desktop: true, context_menu: true }
     }
 
     #[cfg(feature = "screenshot")]
@@ -104,9 +95,7 @@ impl Wizard {
     }
 
     fn apply(&self, cfg: &mut Config) -> Result<(), String> {
-        cfg.mode = self.mode;
         cfg.recovery_percent = self.recovery;
-        cfg.encrypt_by_default = self.encrypt;
         cfg.wizard_done = true;
         cfg.save();
         let exe = integrate::current_exe();
@@ -169,32 +158,25 @@ impl Wizard {
     }
 
     fn defaults(&mut self, ui: &mut egui::Ui) {
-        theme::h1(ui, "Choose your defaults");
-        theme::muted(
-            ui,
-            "Used for quick compression from the right-click menu. You can change them later in Settings.",
-        );
+        let p = palette(ui.ctx());
+        theme::h1(ui, "Protect against damage");
+        theme::muted(ui, "Lode adds recovery data to every archive. You can change this later in Settings.");
         ui.add_space(14.0);
-        theme::h2(ui, "Compression");
-        theme::segmented(
-            ui,
-            &mut self.mode,
-            &[(ModeChoice::Fast, "Fast"), (ModeChoice::Balanced, "Balanced"), (ModeChoice::Smallest, "Smallest")],
-        );
-        theme::muted(ui, self.mode.describe());
-        ui.add_space(16.0);
         theme::h2(ui, "Recovery data");
         ui.add(egui::Slider::new(&mut self.recovery, 0.0..=20.0).step_by(0.5).suffix(" %"));
+        ui.add(egui::Label::new(RichText::new(theme::recovery_hint(self.recovery)).color(p.muted)).wrap());
+        ui.add_space(18.0);
+        theme::h2(ui, "Compression");
         ui.add(
-            egui::Label::new(RichText::new(theme::recovery_hint(self.recovery)).color(palette(ui.ctx()).muted)).wrap(),
-        );
-        ui.add_space(16.0);
-        theme::h2(ui, "Privacy");
-        theme::switch_row(
-            ui,
-            &mut self.encrypt,
-            "Always protect new archives with a password",
-            "Hides contents and file names. Lode asks for a password when you compress.",
+            egui::Label::new(
+                RichText::new(
+                    "Lode chooses the best method for each kind of data automatically: strong compression for \
+                     documents, code and programs, and no wasted effort on photos, videos and other files that \
+                     are already compressed. Extracting is always fast.",
+                )
+                .color(p.muted),
+            )
+            .wrap(),
         );
     }
 
@@ -265,12 +247,7 @@ impl Wizard {
             ui.label(RichText::new("You're all set").size(26.0).strong());
         });
         ui.add_space(14.0);
-        let mode = match self.mode {
-            ModeChoice::Fast => "Fast",
-            ModeChoice::Balanced => "Balanced",
-            ModeChoice::Smallest => "Smallest",
-        };
-        feature(ui, "⚙", "Defaults", &format!("{mode} compression with {:.1} % recovery data.", self.recovery));
+        feature(ui, "🛡", "Recovery data", &theme::recovery_hint(self.recovery));
         feature(
             ui,
             "🖱",

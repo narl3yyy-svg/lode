@@ -100,8 +100,13 @@ Reproduce with [`scripts/bench.sh`](scripts/bench.sh) on your own data.
 A clean, modern desktop application for KDE Plasma (and other Linux desktops) with a dark and
 light theme that follows your system:
 
-* **Create archives** by dropping files on the window: choose the compression mode, recovery
-  data and an optional password, with a password-strength meter.
+* **Create archives** by dropping files on the window. Lode uses its **Balanced** compression
+  for everything, choosing the best method for each kind of data automatically. You choose the
+  recovery data and an optional password, with a strength meter. Every new archive is **read
+  back from disk and verified** before Lode reports success, so a failing drive is caught
+  immediately.
+* **Lode's own file dialogs** for adding files, saving and extracting, in the same look as the
+  rest of the app, with your Desktop/Documents/Downloads folders and drives in the sidebar.
 * **Browse archives** like folders, search them, open a file with a double-click, extract
   everything or just a selection, switch between saved versions, and **Verify** or **Repair**
   with one click.
@@ -112,8 +117,8 @@ light theme that follows your system:
   folder is extracted as that folder, anything else goes into a new folder named after the archive.
 * **Private by design.** With a password, file names, folders, sizes and dates are encrypted
   together with the contents: without the password nobody can even see the list of files.
-  Turn on *Settings › Privacy › Always protect new archives with a password* to encrypt every
-  new archive, including the ones made with *Compress here* in the right-click menu.
+  Use *Protect with a password* when creating an archive, or *Compress with password…* in the
+  right-click menu.
 * **First-run setup wizard** that explains what Lode does and lets you choose your default
   compression, recovery data and whether Lode is added to the app menu and the right-click menu.
   Everything can be changed later in **Settings**.
@@ -176,6 +181,14 @@ that was interrupted. With 3 %, damage to up to about 3 % of the archive can be 
 5–10 % long-term storage, and more for unreliable media. With 0 %, damage is still detected by
 *Verify* but cannot be repaired. Small archives show a slightly higher value (for example
 3.5 %) because some recovery data is always kept as a minimum.
+
+### Why is my archive about the same size as the original (or a little bigger)?
+
+Photos, videos, music, game data and other archives (zip, 7z, …) are **already compressed**. No
+compressor can shrink them much: on such data zstd and xz save about 1 %. Lode notices this,
+stores the data as it is (only spending effort where it pays off), and adds the recovery data
+you chose. The archive is then about the original size plus that recovery data (3 % by default).
+Lode's result window tells you when this is the case.
 
 ### Troubleshooting
 
@@ -324,7 +337,7 @@ Found a security issue? Please see [SECURITY.md](SECURITY.md).
 
 ## Status and versioning
 
-Lode is at **0.2.1**. Version 0.2 added the desktop app. The on-disk format is **version 1** and
+Lode is at **0.2.2**. Version 0.2 added the desktop app. The on-disk format is **version 1** and
 fully documented. Format changes before 1.0 will remain readable by newer releases or come
 with a migration path. See [CHANGELOG.md](CHANGELOG.md).
 

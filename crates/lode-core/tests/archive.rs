@@ -324,10 +324,21 @@ fn first_data_record(arc: &Path, creds: &[Credential]) -> (u64, u64) {
     (r.offset, r.len)
 }
 
+/// Damage `len` bytes at `offset`. XOR with a non-zero mask so every byte is
+/// guaranteed to change (overwriting with random bytes leaves a byte unchanged
+/// 1 time in 256, which made damage tests flaky).
 fn flip(arc: &Path, offset: u64, len: usize, seed: u64) {
+    use std::io::Read;
     let mut f = fs::File::options().read(true).write(true).open(arc).unwrap();
     f.seek(SeekFrom::Start(offset)).unwrap();
-    f.write_all(&random_bytes(len, seed)).unwrap();
+    let mut buf = vec![0u8; len];
+    let n = f.read(&mut buf).unwrap();
+    buf.truncate(n);
+    for (b, r) in buf.iter_mut().zip(random_bytes(n, seed)) {
+        *b ^= r | 1;
+    }
+    f.seek(SeekFrom::Start(offset)).unwrap();
+    f.write_all(&buf).unwrap();
 }
 
 #[test]

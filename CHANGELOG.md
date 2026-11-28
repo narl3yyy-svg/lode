@@ -4,6 +4,34 @@ All notable changes to Lode are documented here. The project follows
 [Semantic Versioning](https://semver.org/). The on-disk format has its own version
 number, documented in [docs/FORMAT.md](docs/FORMAT.md).
 
+## [0.2.2] - 2026-11-28
+
+### Changed
+- The desktop app always uses Balanced compression: the Fast/Smallest choice is gone from the
+  Create page, Settings and the setup wizard. (The `lode` command line keeps `--fast` and
+  `--smallest` for scripts.)
+- Settings now has a single *Recovery data* section; the *Defaults for new archives* and
+  *Privacy* (always encrypt) sections were removed. Encrypt per archive with *Protect with a
+  password* or *Compress with password…* in the right-click menu.
+- The setup wizard's third step is now *Protect against damage* (recovery data).
+- Nearly incompressible data (game data, media) gets a cheap fast pass instead of being stored
+  raw whenever that still saves at least 0.5 %; a 883 MB game pack now ends up smaller than the
+  original (before recovery data) at the same speed.
+
+### Added
+- Lode's own file dialog, matching the app's theme, for adding files and folders, saving,
+  opening archives, choosing where to extract and picking key files: places sidebar with the
+  XDG folders and mounted drives, back/up, editable location, multi-select, hidden files.
+  The `rfd` dependency (and its D-Bus stack) is gone.
+- Every new archive is read back from disk and fully verified before success is reported.
+- The result window explains when files were already compressed and why the archive is about
+  their original size.
+
+### Fixed
+- "1 files and 0 folders" wording, and a confusing ratio below 1:1, in result windows.
+- A flaky test: its damage helper overwrote bytes with random values, which left a byte
+  unchanged 1 time in 256 (so no damage existed to detect). It now always changes the bytes.
+
 ## [0.2.1] - 2026-11-28
 
 ### Fixed
@@ -73,6 +101,7 @@ First public release. Archive format version 1.
 - **FUSE mount** (`lode mount`), `lode cat`, streaming to stdout, `lode protect`,
   `lode keygen`, `lode info` with archive root hash.
 
+[0.2.2]: https://github.com/narl3yyy-svg/lode/releases/tag/v0.2.2
 [0.2.1]: https://github.com/narl3yyy-svg/lode/releases/tag/v0.2.1
 [0.2.0]: https://github.com/narl3yyy-svg/lode/releases/tag/v0.2.0
 [0.1.0]: https://github.com/narl3yyy-svg/lode/releases/tag/v0.1.0

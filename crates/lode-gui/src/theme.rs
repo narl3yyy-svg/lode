@@ -257,6 +257,17 @@ pub fn paint_file_icon(painter: &egui::Painter, c: egui::Pos2, is_dir: bool, col
     }
 }
 
+/// Vector drive icon (disk with a status light).
+pub fn paint_drive_icon(painter: &egui::Painter, c: egui::Pos2, color: Color32) {
+    let r = Rect::from_center_size(c, Vec2::new(16.0, 11.0));
+    painter.rect_stroke(r, CornerRadius::same(3), Stroke::new(1.4, color), egui::StrokeKind::Inside);
+    painter.line_segment(
+        [egui::pos2(r.left() + 3.0, r.center().y + 1.5), egui::pos2(r.right() - 6.0, r.center().y + 1.5)],
+        Stroke::new(1.2, color),
+    );
+    painter.circle_filled(egui::pos2(r.right() - 3.5, r.center().y + 1.5), 1.3, color);
+}
+
 /// iOS/Plasma style switch.
 pub fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
     let p = palette(ui.ctx());

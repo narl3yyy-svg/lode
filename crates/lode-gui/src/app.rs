@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,7 +12,8 @@ use lode::catalog::{Entry, Kind};
 use lode::crypto::{Credential, SecretKey};
 use lode::extract::Overwrite;
 
-use crate::config::{Config, ModeChoice, ThemeChoice};
+use crate::config::{Config, ThemeChoice};
+use crate::filedialog::{FileDialog, Kind as DialogKind, Outcome as DialogOutcome};
 use crate::integrate;
 use crate::jobs::{self, Job, Opened, Outcome};
 use crate::theme::{self, human, palette};
@@ -69,26 +69,8 @@ type RetryFn = Box<dyn Fn(&mut LodeApp, &egui::Context, Overwrite)>;
 type Action = Box<dyn FnOnce(&mut LodeApp, &egui::Context)>;
 
 enum Prompt {
-    /// Choose a password for a new archive (right-click compress while
-    /// "always encrypt" is on).
-    NewPassword {
-        inputs: Vec<PathBuf>,
-        output: PathBuf,
-        pw1: Zeroizing<String>,
-        pw2: Zeroizing<String>,
-        error: Option<String>,
-    },
-    Password {
-        path: PathBuf,
-        purpose: Purpose,
-        input: Zeroizing<String>,
-        error: Option<String>,
-        pubkey_only: bool,
-    },
-    Exists {
-        message: String,
-        retry: RetryFn,
-    },
+    Password { path: PathBuf, purpose: Purpose, input: Zeroizing<String>, error: Option<String>, pubkey_only: bool },
+    Exists { message: String, retry: RetryFn },
 }
 
 enum Picked {
@@ -126,7 +108,6 @@ pub struct LodeApp {
     inputs: Vec<PathBuf>,
     output: String,
     output_auto: bool,
-    mode: ModeChoice,
     recovery: f32,
     encrypt: bool,
     pw1: Zeroizing<String>,
@@ -146,7 +127,7 @@ pub struct LodeApp {
     open_after_extract: Option<PathBuf>,
     result: Option<ResultView>,
     prompt: Option<Prompt>,
-    picker: Option<Receiver<Picked>>,
+    dialog: Option<Dialog>,
     queue: VecDeque<Task>,
     key_file: Option<PathBuf>,
     error: Option<String>,
@@ -163,6 +144,14 @@ fn apply_theme(ctx: &egui::Context, t: ThemeChoice) {
         ThemeChoice::Light => egui::ThemePreference::Light,
         ThemeChoice::Dark => egui::ThemePreference::Dark,
     });
+}
+
+fn plural(n: u64, word: &str) -> String {
+    if n == 1 {
+        format!("1 {word}")
+    } else {
+        format!("{n} {word}s")
+    }
 }
 
 /// Left-column label of the options grid, aligned with the top of its row.
@@ -260,16 +249,10 @@ fn open_with_default_app(p: &Path) {
     let _ = std::process::Command::new("xdg-open").arg(p).spawn();
 }
 
-fn pick(f: impl FnOnce() -> Option<Picked> + Send + 'static, ctx: &egui::Context) -> Receiver<Picked> {
-    let (tx, rx) = channel();
-    let ctx = ctx.clone();
-    std::thread::spawn(move || {
-        if let Some(p) = f() {
-            let _ = tx.send(p);
-        }
-        ctx.request_repaint();
-    });
-    rx
+/// An open file dialog and what to do with its result.
+struct Dialog {
+    fd: FileDialog,
+    on_pick: Box<dyn FnOnce(Vec<PathBuf>) -> Option<Picked>>,
 }
 
 impl LodeApp {
@@ -281,7 +264,6 @@ impl LodeApp {
         let compact = launch.compact();
         let wizard = (!cfg.wizard_done && matches!(launch, Launch::Normal)).then(|| Wizard::new(&cfg));
         let mut app = Self {
-            mode: cfg.mode,
             recovery: cfg.recovery_percent,
             cfg,
             compact,
@@ -306,14 +288,13 @@ impl LodeApp {
             open_after_extract: None,
             result: None,
             prompt: None,
-            picker: None,
+            dialog: None,
             queue: VecDeque::new(),
             key_file: None,
             error: None,
             integration_error: None,
         };
         prune_previews();
-        app.encrypt = app.cfg.encrypt_by_default;
         let ctx = &cc.egui_ctx;
         match launch {
             Launch::Normal => {}
@@ -327,7 +308,7 @@ impl LodeApp {
                     app.queue.push_back(Task::Compress { inputs: files, output });
                 } else {
                     app.add_inputs(files);
-                    app.encrypt = encrypt || app.cfg.encrypt_by_default;
+                    app.encrypt = encrypt;
                 }
             }
             Launch::ExtractHere(files) => {
@@ -336,17 +317,10 @@ impl LodeApp {
                 }
             }
             Launch::ExtractTo(files) => {
-                let first = files.first().cloned();
-                app.picker = Some(pick(
-                    move || {
-                        let mut d = rfd::FileDialog::new().set_title("Extract to");
-                        if let Some(dir) = first.as_ref().and_then(|f| f.parent()) {
-                            d = d.set_directory(dir);
-                        }
-                        d.pick_folder().map(Picked::ExtractToFor)
-                    },
-                    ctx,
-                ));
+                let start = files.first().and_then(|f| f.parent()).map(Path::to_path_buf);
+                app.open_dialog(DialogKind::Folder { action: "Extract here" }, "Extract to", start, |v| {
+                    v.into_iter().next().map(Picked::ExtractToFor)
+                });
                 app.queue = files.into_iter().map(|f| Task::Open(f, Purpose::Browse)).collect();
             }
             Launch::Verify(p) => app.queue.push_back(Task::Open(p, Purpose::Verify)),
@@ -372,17 +346,7 @@ impl LodeApp {
     fn start_task(&mut self, ctx: &egui::Context, t: Task) {
         match t {
             Task::Compress { inputs, output } => {
-                if self.cfg.encrypt_by_default {
-                    self.prompt = Some(Prompt::NewPassword {
-                        inputs,
-                        output,
-                        pw1: Zeroizing::new(String::new()),
-                        pw2: Zeroizing::new(String::new()),
-                        error: None,
-                    });
-                } else {
-                    self.compress_with(ctx, inputs, output, None);
-                }
+                self.compress_with(ctx, inputs, output, None);
             }
             Task::Open(p, purpose) => self.begin_open(ctx, p, purpose),
         }
@@ -397,7 +361,7 @@ impl LodeApp {
         pw: Option<Zeroizing<Vec<u8>>>,
     ) {
         let mut opts = lode::writer::WriteOptions {
-            codec: lode::codec::CodecSettings { mode: self.cfg.mode.to_mode(), zstd_level: None },
+            codec: Config::codec(),
             recovery_ppm: self.cfg.recovery_ppm(),
             ..Default::default()
         };
@@ -451,7 +415,7 @@ impl LodeApp {
             return;
         }
         let mut opts = lode::writer::WriteOptions {
-            codec: lode::codec::CodecSettings { mode: self.mode.to_mode(), zstd_level: None },
+            codec: Config::codec(),
             recovery_ppm: (self.recovery.clamp(0.0, 50.0) * 10_000.0).round() as u32,
             ..Default::default()
         };
@@ -502,14 +466,36 @@ impl LodeApp {
                     0.0
                 };
                 let mut lines = vec![
-                    format!("{} files and {} folders", summary.files, summary.dirs),
-                    format!("{} → {}  ({ratio:.2}:1)", human(summary.input_bytes), human(summary.archive_bytes)),
+                    match summary.dirs {
+                        0 => plural(summary.files, "file"),
+                        d => format!("{} and {}", plural(summary.files, "file"), plural(d, "folder")),
+                    },
+                    if ratio >= 1.0 {
+                        format!("{} → {}  ({ratio:.2}:1)", human(summary.input_bytes), human(summary.archive_bytes))
+                    } else {
+                        format!("{} → {}", human(summary.input_bytes), human(summary.archive_bytes))
+                    },
                 ];
                 if summary.dedup_bytes > 0 {
                     lines.push(format!("{} of duplicate data stored only once", human(summary.dedup_bytes)));
                 }
                 if summary.recovery_bytes > 0 {
                     lines.push(format!("Protected by {} of recovery data", human(summary.recovery_bytes)));
+                }
+                lines.push("Verified: read back from disk and every file checked".into());
+                if summary.input_bytes > 1 << 20 && summary.archive_bytes as f64 > summary.input_bytes as f64 * 0.95 {
+                    lines.push(format!(
+                        "These files were already compressed (like photos, videos, game data or other archives), \
+                         so there was almost nothing left to shrink. Lode stored them safely as they are{}.",
+                        if summary.recovery_bytes > 0 {
+                            format!(
+                                ", plus {} of recovery data that can repair the archive if it is ever damaged",
+                                human(summary.recovery_bytes)
+                            )
+                        } else {
+                            String::new()
+                        }
+                    ));
                 }
                 for w in summary.warnings.iter().take(5) {
                     lines.push(format!("⚠ {w}"));
@@ -568,13 +554,15 @@ impl LodeApp {
                     open_with_default_app(&file);
                     return;
                 }
-                let mut lines = vec![format!(
-                    "{} files, {} folders, {} links ({})",
-                    report.files,
-                    report.dirs,
-                    report.links,
-                    human(report.bytes)
-                )];
+                let mut parts = vec![plural(report.files, "file")];
+                if report.dirs > 0 {
+                    parts.push(plural(report.dirs, "folder"));
+                }
+                if report.links > 0 {
+                    parts.push(plural(report.links, "link"));
+                }
+                let mut lines = vec![format!("{} ({})", parts.join(", "), human(report.bytes))];
+                lines.push("Every file was checked against its checksum while extracting".into());
                 if report.skipped > 0 {
                     lines.push(format!("Skipped {} existing file(s)", report.skipped));
                 }
@@ -662,50 +650,8 @@ impl LodeApp {
                 ctx.request_repaint_after(Duration::from_millis(100));
             }
         }
-        if let Some(rx) = &self.picker {
-            let got = match rx.try_recv() {
-                Ok(p) => Some(p),
-                Err(std::sync::mpsc::TryRecvError::Empty) => None,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    // The dialog was cancelled.
-                    self.picker = None;
-                    if self.compact {
-                        self.queue.retain(|t| !matches!(t, Task::Open(_, Purpose::Browse)));
-                    }
-                    None
-                }
-            };
-            if let Some(p) = got {
-                self.picker = None;
-                match p {
-                    Picked::Add(files) => self.add_inputs(files),
-                    Picked::SaveAs(mut p) => {
-                        if p.extension().is_none_or(|e| e != "lode") {
-                            p.set_extension("lode");
-                        }
-                        self.output = tilde(&p);
-                        self.output_auto = false;
-                    }
-                    Picked::OpenArchive(p) => self.begin_open(ctx, p, Purpose::Browse),
-                    Picked::ExtractInto(dest, entries) => self.extract_entries(ctx, dest, entries, Overwrite::Never),
-                    Picked::ExtractToFor(dest) => {
-                        // Right-click "Extract to…": remember the destination
-                        // for each queued archive.
-                        self.queue = self
-                            .queue
-                            .drain(..)
-                            .map(|t| match t {
-                                Task::Open(p, _) => Task::Open(p, Purpose::ExtractTo(dest.clone())),
-                                t => t,
-                            })
-                            .collect();
-                    }
-                    Picked::KeyFile(p) => self.key_file = Some(p),
-                }
-            }
-        }
         // Run queued quick tasks one at a time.
-        let busy = self.job.is_some() || self.prompt.is_some() || self.picker.is_some();
+        let busy = self.job.is_some() || self.prompt.is_some() || self.dialog.is_some();
         let failed = self.result.as_ref().is_some_and(|r| !r.ok);
         if !busy && !failed && (self.result.is_none() || self.compact) {
             if let Some(t) = self.queue.pop_front() {
@@ -714,6 +660,70 @@ impl LodeApp {
                 }
                 self.start_task(ctx, t);
             }
+        }
+    }
+
+    fn open_dialog(
+        &mut self,
+        kind: DialogKind,
+        title: &str,
+        start: Option<PathBuf>,
+        on_pick: impl FnOnce(Vec<PathBuf>) -> Option<Picked> + 'static,
+    ) {
+        if self.dialog.is_none() {
+            self.dialog =
+                Some(Dialog { fd: FileDialog::new(kind, title, start.as_deref()), on_pick: Box::new(on_pick) });
+        }
+    }
+
+    fn dialog_ui(&mut self, ctx: &egui::Context) {
+        let Some(d) = &mut self.dialog else { return };
+        match d.fd.show(ctx) {
+            DialogOutcome::Open => {}
+            DialogOutcome::Cancel => {
+                self.dialog = None;
+                if self.compact {
+                    // Right-click "Extract to…" cancelled: nothing left to do.
+                    self.queue.retain(|t| !matches!(t, Task::Open(_, Purpose::Browse)));
+                }
+            }
+            DialogOutcome::Picked(paths) => {
+                let d = self.dialog.take().expect("dialog open");
+                if let Some(p) = (d.on_pick)(paths) {
+                    self.apply_picked(ctx, p);
+                }
+            }
+        }
+    }
+
+    fn apply_picked(&mut self, ctx: &egui::Context, p: Picked) {
+        match p {
+            Picked::Add(files) => {
+                self.page = Page::Create;
+                self.add_inputs(files);
+            }
+            Picked::SaveAs(mut p) => {
+                if p.extension().is_none_or(|e| e != "lode") {
+                    p.set_extension("lode");
+                }
+                self.output = tilde(&p);
+                self.output_auto = false;
+            }
+            Picked::OpenArchive(p) => self.begin_open(ctx, p, Purpose::Browse),
+            Picked::ExtractInto(dest, entries) => self.extract_entries(ctx, dest, entries, Overwrite::Never),
+            Picked::ExtractToFor(dest) => {
+                // Right-click "Extract to…": the destination for every queued archive.
+                self.queue = self
+                    .queue
+                    .drain(..)
+                    .map(|t| match t {
+                        Task::Open(p, _) => Task::Open(p, Purpose::ExtractTo(dest.clone())),
+                        t => t,
+                    })
+                    .collect();
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(520.0, 330.0)));
+            }
+            Picked::KeyFile(p) => self.key_file = Some(p),
         }
     }
 
@@ -743,7 +753,6 @@ impl eframe::App for LodeApp {
         if let Some(w) = &mut self.wizard {
             if let Some(done) = w.show(ui, &mut self.cfg) {
                 self.integration_error = done.err();
-                self.mode = self.cfg.mode;
                 self.recovery = self.cfg.recovery_percent;
                 self.wizard = None;
             }
@@ -755,6 +764,7 @@ impl eframe::App for LodeApp {
                 .frame(egui::Frame::NONE.fill(p.bg).inner_margin(Margin::same(18)))
                 .show(ui, |ui| self.compact_ui(ui));
             self.prompt_modal(&ctx);
+            self.dialog_ui(&ctx);
             return;
         }
 
@@ -777,6 +787,7 @@ impl eframe::App for LodeApp {
         self.job_modal(&ctx);
         self.prompt_modal(&ctx);
         self.result_modal(&ctx);
+        self.dialog_ui(&ctx);
     }
 }
 
@@ -790,6 +801,22 @@ impl LodeApp {
         if n == 0 {
             match std::env::var("LODE_SCENE").unwrap_or_default().as_str() {
                 "settings" => self.page = Page::Settings,
+                "dialog:add" => {
+                    self.open_dialog(DialogKind::Add { folders: false }, "Add files and folders", None, |v| {
+                        Some(Picked::Add(v))
+                    })
+                }
+                "dialog:save" => {
+                    let start = Some(crate::config::home().join("Documents/Projects.lode"));
+                    self.open_dialog(DialogKind::SaveArchive, "Save archive as", start, |v| {
+                        v.into_iter().next().map(Picked::SaveAs)
+                    })
+                }
+                "dialog:folder" => {
+                    self.open_dialog(DialogKind::Folder { action: "Extract here" }, "Extract to", None, |v| {
+                        v.into_iter().next().map(Picked::ExtractToFor)
+                    })
+                }
                 "archive-empty" => self.page = Page::Archive,
                 s if s.starts_with("wizard:") => {
                     let mut w = Wizard::new(&self.cfg);
@@ -808,7 +835,8 @@ impl LodeApp {
                 }
             }
         }
-        if n == 40 {
+        let shot_frame: u32 = std::env::var("LODE_SHOT_FRAME").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
+        if n == shot_frame && self.job.is_none() || n == shot_frame + 3000 {
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| {
                 let (w, h) = (img.size[0] as u32, img.size[1] as u32);
                 if let Some(mut pix) = resvg::tiny_skia::Pixmap::new(w, h) {
@@ -883,24 +911,25 @@ impl LodeApp {
             theme::card(ui, |ui| {
                 let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
                 let resp = theme::drop_zone(ui, !self.inputs.is_empty(), hovering);
-                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && self.picker.is_none() {
-                    self.picker = Some(pick(
-                        || rfd::FileDialog::new().set_title("Add files").pick_files().map(Picked::Add),
-                        &ctx,
-                    ));
+                let start = self.inputs.last().and_then(|f| f.parent()).map(Path::to_path_buf);
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    self.open_dialog(DialogKind::Add { folders: false }, "Add files and folders", start.clone(), |v| {
+                        Some(Picked::Add(v))
+                    });
                 }
                 ui.horizontal(|ui| {
-                    if theme::secondary(ui, "+  Add files").clicked() && self.picker.is_none() {
-                        self.picker = Some(pick(
-                            || rfd::FileDialog::new().set_title("Add files").pick_files().map(Picked::Add),
-                            &ctx,
-                        ));
+                    if theme::secondary(ui, "+  Add files").clicked() {
+                        self.open_dialog(
+                            DialogKind::Add { folders: false },
+                            "Add files and folders",
+                            start.clone(),
+                            |v| Some(Picked::Add(v)),
+                        );
                     }
-                    if theme::secondary(ui, "+  Add folder").clicked() && self.picker.is_none() {
-                        self.picker = Some(pick(
-                            || rfd::FileDialog::new().set_title("Add folders").pick_folders().map(Picked::Add),
-                            &ctx,
-                        ));
+                    if theme::secondary(ui, "+  Add folder").clicked() {
+                        self.open_dialog(DialogKind::Add { folders: true }, "Add a folder", start.clone(), |v| {
+                            Some(Picked::Add(v))
+                        });
                     }
                     if !self.inputs.is_empty() {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -958,39 +987,16 @@ impl LodeApp {
                         {
                             self.output_auto = false;
                         }
-                        if theme::secondary(ui, "Browse…").clicked() && self.picker.is_none() {
-                            let start = expand_tilde(&self.output);
-                            self.picker = Some(pick(
-                                move || {
-                                    let mut d = rfd::FileDialog::new()
-                                        .set_title("Save archive as")
-                                        .add_filter("Lode archive", &["lode"]);
-                                    if let Some(dir) = start.parent().filter(|d| d.is_dir()) {
-                                        d = d.set_directory(dir);
-                                    }
-                                    if let Some(n) = start.file_name() {
-                                        d = d.set_file_name(n.to_string_lossy());
-                                    }
-                                    d.save_file().map(Picked::SaveAs)
-                                },
-                                &ctx,
-                            ));
+                        if theme::secondary(ui, "Browse…").clicked() {
+                            let start = if self.output.trim().is_empty() {
+                                None
+                            } else {
+                                Some(expand_tilde(self.output.trim()))
+                            };
+                            self.open_dialog(DialogKind::SaveArchive, "Save archive as", start, |v| {
+                                v.into_iter().next().map(Picked::SaveAs)
+                            });
                         }
-                    });
-                    ui.end_row();
-
-                    grid_label(ui, "Compression");
-                    ui.vertical(|ui| {
-                        theme::segmented(
-                            ui,
-                            &mut self.mode,
-                            &[
-                                (ModeChoice::Fast, "Fast"),
-                                (ModeChoice::Balanced, "Balanced"),
-                                (ModeChoice::Smallest, "Smallest"),
-                            ],
-                        );
-                        theme::muted(ui, self.mode.describe());
                     });
                     ui.end_row();
 
@@ -1122,17 +1128,11 @@ impl LodeApp {
                             .fit_to_exact_size(Vec2::splat(72.0)),
                     );
                     ui.add_space(6.0);
-                    if theme::primary(ui, "Open an archive…", self.picker.is_none()).clicked() {
-                        self.picker = Some(pick(
-                            || {
-                                rfd::FileDialog::new()
-                                    .set_title("Open archive")
-                                    .add_filter("Lode archive", &["lode"])
-                                    .pick_file()
-                                    .map(Picked::OpenArchive)
-                            },
-                            &ctx,
-                        ));
+                    if theme::primary(ui, "Open an archive…", self.dialog.is_none()).clicked() {
+                        let start = self.cfg.recent.first().and_then(|r| r.parent()).map(Path::to_path_buf);
+                        self.open_dialog(DialogKind::OpenArchive, "Open archive", start, |v| {
+                            v.into_iter().next().map(Picked::OpenArchive)
+                        });
                     }
                     theme::muted(ui, "or drop a .lode file on this window");
                     ui.add_space(6.0);
@@ -1250,34 +1250,22 @@ impl LodeApp {
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             let sel = self.selected.len();
-            if theme::primary(ui, "Extract all…", self.job.is_none()).clicked() && self.picker.is_none() {
+            if theme::primary(ui, "Extract all…", self.job.is_none()).clicked() {
                 let entries = self.opened.as_ref().unwrap().view.clone();
                 let start = path.parent().map(Path::to_path_buf);
-                self.picker = Some(pick(
-                    move || {
-                        let mut d = rfd::FileDialog::new().set_title("Extract to");
-                        if let Some(s) = start {
-                            d = d.set_directory(s);
-                        }
-                        d.pick_folder().map(|dest| Picked::ExtractInto(dest, entries))
-                    },
-                    &ctx,
-                ));
+                self.open_dialog(DialogKind::Folder { action: "Extract here" }, "Extract to", start, move |v| {
+                    v.into_iter().next().map(|dest| Picked::ExtractInto(dest, entries))
+                });
             }
-            if sel > 0 && theme::secondary(ui, &format!("Extract selected ({sel})…")).clicked() && self.picker.is_none()
-            {
+            if sel > 0 && theme::secondary(ui, &format!("Extract selected ({sel})…")).clicked() {
                 let entries = self.selected_entries();
                 let start = path.parent().map(Path::to_path_buf);
-                self.picker = Some(pick(
-                    move || {
-                        let mut d = rfd::FileDialog::new().set_title("Extract selected to");
-                        if let Some(s) = start {
-                            d = d.set_directory(s);
-                        }
-                        d.pick_folder().map(|dest| Picked::ExtractInto(dest, entries))
-                    },
-                    &ctx,
-                ));
+                self.open_dialog(
+                    DialogKind::Folder { action: "Extract here" },
+                    "Extract selected to",
+                    start,
+                    move |v| v.into_iter().next().map(|dest| Picked::ExtractInto(dest, entries)),
+                );
             }
             if theme::secondary(ui, "✔ Verify").clicked() {
                 let a = Arc::clone(&self.opened.as_ref().unwrap().archive);
@@ -1496,50 +1484,20 @@ impl LodeApp {
                 }
             });
             theme::card(ui, |ui| {
-                theme::h2(ui, "Defaults for new archives");
-                theme::muted(ui, "Used by the right-click menu and as the starting point on the Create page.");
+                theme::h2(ui, "Recovery data");
+                theme::muted(ui, "Added to every new archive, including ones made from the right-click menu.");
                 ui.add_space(4.0);
-                if theme::segmented(
-                    ui,
-                    &mut self.cfg.mode,
-                    &[
-                        (ModeChoice::Fast, "Fast"),
-                        (ModeChoice::Balanced, "Balanced"),
-                        (ModeChoice::Smallest, "Smallest"),
-                    ],
-                ) {
-                    self.mode = self.cfg.mode;
+                if ui
+                    .add(egui::Slider::new(&mut self.cfg.recovery_percent, 0.0..=20.0).step_by(0.5).suffix(" %"))
+                    .changed()
+                {
+                    self.recovery = self.cfg.recovery_percent;
                     self.cfg.save();
                 }
-                theme::muted(ui, self.cfg.mode.describe());
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label("Recovery data");
-                    if ui
-                        .add(egui::Slider::new(&mut self.cfg.recovery_percent, 0.0..=20.0).step_by(0.5).suffix(" %"))
-                        .changed()
-                    {
-                        self.recovery = self.cfg.recovery_percent;
-                        self.cfg.save();
-                    }
-                });
                 ui.add(
                     egui::Label::new(RichText::new(theme::recovery_hint(self.cfg.recovery_percent)).color(p.muted))
                         .wrap(),
                 );
-            });
-            theme::card(ui, |ui| {
-                theme::h2(ui, "Privacy");
-                if theme::switch_row(
-                    ui,
-                    &mut self.cfg.encrypt_by_default,
-                    "Always protect new archives with a password",
-                    "Every new archive is encrypted, including its file names, so nobody can see what is inside \
-                     without the password. Compress here in the right-click menu asks for the password.",
-                ) {
-                    self.encrypt = self.cfg.encrypt_by_default;
-                    self.cfg.save();
-                }
             });
             theme::card(ui, |ui| {
                 theme::h2(ui, "Desktop integration");
@@ -1635,7 +1593,7 @@ impl LodeApp {
             });
             return;
         }
-        if self.prompt.is_none() && self.picker.is_none() && self.queue.is_empty() {
+        if self.prompt.is_none() && self.dialog.is_none() && self.queue.is_empty() {
             // Nothing left to do (e.g. the folder picker was cancelled).
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else {
@@ -1781,16 +1739,10 @@ impl LodeApp {
                     }
                     ui.horizontal(|ui| {
                         if theme::secondary(ui, "Use a key file…").clicked() {
-                            action = Some(Box::new(|app, ctx| {
-                                app.picker = Some(pick(
-                                    || {
-                                        rfd::FileDialog::new()
-                                            .set_title("Secret key file")
-                                            .pick_file()
-                                            .map(Picked::KeyFile)
-                                    },
-                                    ctx,
-                                ));
+                            action = Some(Box::new(|app, _ctx| {
+                                app.open_dialog(DialogKind::OpenFile, "Secret key file", None, |v| {
+                                    v.into_iter().next().map(Picked::KeyFile)
+                                });
                             }));
                         }
                         if let Some(k) = &key_file {
@@ -1851,73 +1803,6 @@ impl LodeApp {
                     }
                 });
             }
-            Some(Prompt::NewPassword { inputs, output, pw1, pw2, error }) => {
-                egui::Modal::new(egui::Id::unique("newpw")).show(ctx, |ui| {
-                    ui.set_width(420.0);
-                    theme::h2(ui, "🔑 Protect with a password");
-                    theme::muted(
-                        ui,
-                        format!("{} · contents and file names will be encrypted", jobs::file_name(output)),
-                    );
-                    ui.add_space(6.0);
-                    let r1 = ui.add(
-                        egui::TextEdit::singleline(&mut **pw1)
-                            .password(true)
-                            .hint_text("Password")
-                            .desired_width(f32::INFINITY),
-                    );
-                    if pw1.is_empty() && pw2.is_empty() && !r1.has_focus() {
-                        r1.request_focus();
-                    }
-                    let r2 = ui.add(
-                        egui::TextEdit::singleline(&mut **pw2)
-                            .password(true)
-                            .hint_text("Repeat password")
-                            .desired_width(f32::INFINITY),
-                    );
-                    theme::strength_bar(ui, pw1);
-                    if let Some(e) = error {
-                        ui.label(RichText::new(e.as_str()).color(p.danger));
-                    }
-                    theme::muted(ui, "There is no way to recover a forgotten password.");
-                    ui.add_space(6.0);
-                    let mut submit = r2.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    #[cfg(feature = "screenshot")]
-                    if let Ok(pw) = std::env::var("LODE_TEST_PASSWORD") {
-                        if pw1.is_empty() {
-                            pw1.push_str(&pw);
-                            pw2.push_str(&pw);
-                            submit = true;
-                        }
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                        submit |= theme::primary(ui, "Compress", true).clicked();
-                        if theme::secondary(ui, "Cancel").clicked() {
-                            action = Some(Box::new(|app, ctx| {
-                                app.prompt = None;
-                                app.queue.clear();
-                                if app.compact {
-                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                                }
-                            }));
-                        }
-                    });
-                    if submit {
-                        if pw1.is_empty() {
-                            *error = Some("Enter a password.".into());
-                        } else if **pw1 != **pw2 {
-                            *error = Some("The passwords do not match.".into());
-                        } else {
-                            let pw = Zeroizing::new(pw1.as_bytes().to_vec());
-                            let (inputs, output) = (inputs.clone(), output.clone());
-                            action = Some(Box::new(move |app, ctx| {
-                                app.prompt = None;
-                                app.compress_with(ctx, inputs, output, Some(pw));
-                            }));
-                        }
-                    }
-                });
-            }
             Some(Prompt::Exists { message, .. }) => {
                 let msg = message.clone();
                 egui::Modal::new(egui::Id::unique("exists")).show(ctx, |ui| {
@@ -1969,6 +1854,8 @@ mod tests {
         assert_eq!(expand_tilde(&tilde(&p)), p);
         assert_eq!(expand_tilde("/abs/x.lode"), PathBuf::from("/abs/x.lode"));
         assert_eq!(expand_tilde("~"), home);
+        assert_eq!(plural(1, "file"), "1 file");
+        assert_eq!(plural(3, "folder"), "3 folders");
         assert!(file_uri(Path::new("/a b/ü")).starts_with("file:///a%20b/%C3%BC"));
     }
 }

@@ -128,9 +128,28 @@ pub fn create(ctx: &egui::Context, inputs: Vec<PathBuf>, output: PathBuf, mut op
     Job::spawn(ctx, title, Basis::Read, move |progress, cancel| {
         opts.progress = Some(progress);
         opts.cancel = Some(cancel);
-        match lode::writer::create(Output::Path { path: output.clone(), overwrite: false }, None, &inputs, &opts) {
-            Ok(summary) => Outcome::Created { path: output, summary },
-            Err(e) => err_outcome(e),
+        let summary =
+            match lode::writer::create(Output::Path { path: output.clone(), overwrite: false }, None, &inputs, &opts) {
+                Ok(s) => s,
+                Err(e) => return err_outcome(e),
+            };
+        // Read the new archive back from disk and check every chunk against
+        // its hash, so a failing disk or USB stick is caught now rather than
+        // when the files are needed.
+        let creds: Vec<Credential> = opts.passwords.iter().map(|p| Credential::Password(p.clone())).collect();
+        let check = Archive::open(&output, &creds).and_then(|a| lode::verify::verify(&a, None));
+        match check {
+            Ok(rep) if rep.ok() => Outcome::Created { path: output, summary },
+            Ok(rep) => Outcome::Failed(format!(
+                "{} was written, but reading it back found damage ({}). The disk may be failing; \
+                 try saving to another drive.",
+                output.display(),
+                rep.problems.first().cloned().unwrap_or_default()
+            )),
+            Err(e) => Outcome::Failed(format!(
+                "{} was written, but could not be read back: {e}. The disk may be failing; try another drive.",
+                output.display()
+            )),
         }
     })
 }
