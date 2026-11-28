@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["crates/lode-core", "crates/lode-cli"]
+members = ["crates/lode-core", "crates/lode-cli", "crates/lode-gui"]
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.85"
 license = "GPL-3.0-or-later"
@@ -14,6 +14,7 @@ authors = ["narl3yyy-svg"]
 [profile.release]
 lto = "thin"
 codegen-units = 1
+strip = true
 
 [profile.test]
 opt-level = 2

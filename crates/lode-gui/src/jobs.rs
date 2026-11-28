@@ -1,0 +1,307 @@
+//! Long-running operations on background threads.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::Arc;
+use std::time::Instant;
+
+use eframe::egui;
+use lode::catalog::Entry;
+use lode::crypto::Credential;
+use lode::extract::{ExtractOptions, ExtractReport, Overwrite};
+use lode::reader::Archive;
+use lode::writer::{Output, Progress, Summary, WriteOptions};
+
+/// A successfully opened archive.
+pub struct Opened {
+    pub path: PathBuf,
+    pub archive: Arc<Archive>,
+    pub view: Vec<Entry>,
+    pub generation: Option<u64>,
+}
+
+pub enum Outcome {
+    Created {
+        path: PathBuf,
+        summary: Summary,
+    },
+    Extracted {
+        dest: PathBuf,
+        report: ExtractReport,
+    },
+    Verified {
+        problems: Vec<String>,
+        physical_note: Option<String>,
+        bytes: u64,
+    },
+    Repaired {
+        message: String,
+        ok: bool,
+    },
+    Opened(Box<Opened>),
+    /// Extraction stopped because a file exists; the user may retry.
+    Exists {
+        message: String,
+    },
+    WrongPassword,
+    Failed(String),
+    Cancelled,
+}
+
+/// Which counter drives the progress bar.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Basis {
+    Read,
+    Written,
+    Indeterminate,
+}
+
+pub struct Job {
+    pub title: String,
+    pub progress: Arc<Progress>,
+    pub cancel: Arc<AtomicBool>,
+    pub started: Instant,
+    pub basis: Basis,
+    rx: Receiver<Outcome>,
+}
+
+impl Job {
+    fn spawn(
+        ctx: &egui::Context,
+        title: impl Into<String>,
+        basis: Basis,
+        f: impl FnOnce(Arc<Progress>, Arc<AtomicBool>) -> Outcome + Send + 'static,
+    ) -> Self {
+        let (tx, rx) = channel();
+        let progress = Arc::new(Progress::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (p, c, ctx2) = (Arc::clone(&progress), Arc::clone(&cancel), ctx.clone());
+        std::thread::spawn(move || {
+            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(p, c)))
+                .unwrap_or_else(|_| Outcome::Failed("internal error (the operation crashed)".into()));
+            let _ = tx.send(out);
+            ctx2.request_repaint();
+        });
+        Self { title: title.into(), progress, cancel, started: Instant::now(), basis, rx }
+    }
+
+    /// `Some` once the job has finished.
+    pub fn poll(&self) -> Option<Outcome> {
+        match self.rx.try_recv() {
+            Ok(o) => Some(o),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Outcome::Failed("operation ended unexpectedly".into())),
+        }
+    }
+
+    pub fn fraction(&self) -> Option<f32> {
+        let (done, total) = self.counts();
+        (self.basis != Basis::Indeterminate && total > 0).then(|| (done as f64 / total as f64).clamp(0.0, 1.0) as f32)
+    }
+
+    pub fn counts(&self) -> (u64, u64) {
+        let p = &self.progress;
+        let done = match self.basis {
+            Basis::Written => p.bytes_written.load(Ordering::Relaxed),
+            _ => p.bytes_read.load(Ordering::Relaxed),
+        };
+        (done, p.total_bytes.load(Ordering::Relaxed))
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+}
+
+fn err_outcome(e: lode::Error) -> Outcome {
+    match e {
+        lode::Error::Cancelled => Outcome::Cancelled,
+        lode::Error::WrongKey => Outcome::WrongPassword,
+        lode::Error::AlreadyExists(p) => Outcome::Exists { message: format!("{} already exists", p.display()) },
+        e => Outcome::Failed(e.to_string()),
+    }
+}
+
+pub fn create(ctx: &egui::Context, inputs: Vec<PathBuf>, output: PathBuf, mut opts: WriteOptions) -> Job {
+    let title = format!("Creating {}", file_name(&output));
+    Job::spawn(ctx, title, Basis::Read, move |progress, cancel| {
+        opts.progress = Some(progress);
+        opts.cancel = Some(cancel);
+        match lode::writer::create(Output::Path { path: output.clone(), overwrite: false }, None, &inputs, &opts) {
+            Ok(summary) => Outcome::Created { path: output, summary },
+            Err(e) => err_outcome(e),
+        }
+    })
+}
+
+pub fn open(ctx: &egui::Context, path: PathBuf, creds: Vec<Credential>) -> Job {
+    let title = format!("Opening {}", file_name(&path));
+    Job::spawn(ctx, title, Basis::Indeterminate, move |_, _| match Archive::open(&path, &creds) {
+        Ok(a) => match a.view(None) {
+            Ok(view) => Outcome::Opened(Box::new(Opened { path, archive: Arc::new(a), view, generation: None })),
+            Err(e) => err_outcome(e),
+        },
+        Err(e) => err_outcome(e),
+    })
+}
+
+pub fn extract(
+    ctx: &egui::Context,
+    archive: Arc<Archive>,
+    entries: Vec<Entry>,
+    all: Vec<Entry>,
+    dest: PathBuf,
+    overwrite: Overwrite,
+) -> Job {
+    let title = format!("Extracting to {}", dest.display());
+    Job::spawn(ctx, title, Basis::Written, move |progress, cancel| {
+        progress.total_bytes.store(
+            entries.iter().filter(|e| e.kind() == lode::catalog::Kind::File).map(|e| e.size).sum(),
+            Ordering::Relaxed,
+        );
+        let opts = ExtractOptions {
+            overwrite,
+            xattrs: true,
+            progress: Some(progress),
+            cancel: Some(cancel),
+            ..Default::default()
+        };
+        match lode::extract::extract(&archive, &entries, &all, &dest, &opts) {
+            Ok(report) => Outcome::Extracted { dest, report },
+            Err(e) => err_outcome(e),
+        }
+    })
+}
+
+pub fn verify(ctx: &egui::Context, archive: Arc<Archive>) -> Job {
+    let title = format!("Verifying {}", file_name(archive.path()));
+    Job::spawn(ctx, title, Basis::Read, move |progress, _| {
+        progress.total_bytes.store(archive.file_len(), Ordering::Relaxed);
+        let physical_note = match std::fs::File::open(archive.path()).map(|f| lode::recovery::check(&f, false)) {
+            Ok(Ok(r)) if r.has_recovery && !r.clean() => Some(if r.fully_repairable() {
+                format!(
+                    "Recovery data found {} damaged part(s). All of it can be repaired.",
+                    r.bad_data_shards + r.bad_parity_shards
+                )
+            } else {
+                format!("{} region(s) are damaged beyond the recovery data.", r.unrecoverable_stripes)
+            }),
+            _ => None,
+        };
+        match lode::verify::verify(&archive, Some(&progress)) {
+            Ok(rep) => Outcome::Verified { problems: rep.problems, physical_note, bytes: rep.bytes_verified },
+            Err(e) => err_outcome(e),
+        }
+    })
+}
+
+pub fn repair(ctx: &egui::Context, path: PathBuf) -> Job {
+    let title = format!("Repairing {}", file_name(&path));
+    Job::spawn(ctx, title, Basis::Indeterminate, move |_, _| {
+        let file = match std::fs::OpenOptions::new().read(true).write(true).open(&path) {
+            Ok(f) => f,
+            Err(e) => return Outcome::Failed(format!("{}: {e}", path.display())),
+        };
+        match lode::recovery::check(&file, true) {
+            Ok(r) if !r.has_recovery => Outcome::Repaired {
+                message: "This archive has no recovery data, so it cannot be repaired in place.".into(),
+                ok: false,
+            },
+            Ok(r) if r.clean() => {
+                Outcome::Repaired { message: "No damage found. The archive is healthy.".into(), ok: true }
+            }
+            Ok(r) if r.fully_repairable() => Outcome::Repaired {
+                message: format!("Repaired {} damaged part(s). The archive is healthy again.", r.repaired_shards),
+                ok: true,
+            },
+            Ok(r) => Outcome::Repaired {
+                message: format!(
+                    "Repaired what was possible, but {} region(s) had more damage than the recovery data covers. \
+                     Use `lode salvage` to rescue the remaining files.",
+                    r.unrecoverable_stripes
+                ),
+                ok: false,
+            },
+            Err(e) => err_outcome(e),
+        }
+    })
+}
+
+pub fn file_name(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
+}
+
+/// A free output path next to the inputs: `name.lode`, `name (2).lode`, ...
+pub fn suggest_output(inputs: &[PathBuf]) -> PathBuf {
+    let first = inputs.first().cloned().unwrap_or_else(|| PathBuf::from("archive"));
+    let abs = std::fs::canonicalize(&first).unwrap_or(first);
+    let dir = abs.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+    let base = if inputs.len() == 1 {
+        let n = abs.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "archive".into());
+        // Drop a single extension of files ("report.pdf" -> "report").
+        if abs.is_file() {
+            match n.rsplit_once('.') {
+                Some((stem, _)) if !stem.is_empty() => stem.to_string(),
+                _ => n,
+            }
+        } else {
+            n
+        }
+    } else {
+        dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "archive".into())
+    };
+    free_path(&dir, &base, ".lode")
+}
+
+pub fn free_path(dir: &Path, base: &str, ext: &str) -> PathBuf {
+    let mut p = dir.join(format!("{base}{ext}"));
+    let mut n = 2;
+    while p.symlink_metadata().is_ok() {
+        p = dir.join(format!("{base} ({n}){ext}"));
+        n += 1;
+    }
+    p
+}
+
+/// Where "Extract here" puts things: directly next to the archive if it has
+/// a single top-level item, otherwise into a folder named after the archive.
+pub fn extract_here_dest(archive: &Path, view: &[Entry]) -> PathBuf {
+    let dir = archive.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+    let tops: std::collections::BTreeSet<&[u8]> =
+        view.iter().map(|e| e.path.split(|&b| b == b'/').next().unwrap_or(&e.path)).collect();
+    if tops.len() == 1 {
+        let top = std::ffi::OsStr::new(std::str::from_utf8(tops.iter().next().unwrap()).unwrap_or(""));
+        if !top.is_empty() && dir.join(top).symlink_metadata().is_err() {
+            return dir;
+        }
+    }
+    let stem = archive.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "extracted".into());
+    free_path(&dir, &stem, "")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_names() {
+        let d = tempfile_dir();
+        std::fs::write(d.join("report.pdf"), b"x").unwrap();
+        std::fs::create_dir(d.join("photos")).unwrap();
+        assert_eq!(suggest_output(&[d.join("report.pdf")]), d.join("report.lode"));
+        assert_eq!(suggest_output(&[d.join("photos")]), d.join("photos.lode"));
+        std::fs::write(d.join("photos.lode"), b"x").unwrap();
+        assert_eq!(suggest_output(&[d.join("photos")]), d.join("photos (2).lode"));
+        let parent = d.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(suggest_output(&[d.join("report.pdf"), d.join("photos")]), d.join(format!("{parent}.lode")));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    fn tempfile_dir() -> PathBuf {
+        let d = std::env::temp_dir().join(format!("lode-gui-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+}

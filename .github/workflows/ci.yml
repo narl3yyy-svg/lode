@@ -35,9 +35,13 @@ jobs:
         run: cargo test --workspace
       - name: Build (minimum supported Rust)
         if: matrix.toolchain != 'stable'
-        run: cargo build --workspace --locked
+        # The desktop app needs Rust 1.95 (egui); the library and CLI keep 1.85.
+        run: cargo build --locked -p lode-core -p lode-cli
       - name: Build without FUSE
         run: cargo build -p lode-cli --no-default-features
+      - name: Clippy (screenshot test hook)
+        if: matrix.toolchain == 'stable'
+        run: cargo clippy -p lode-gui --features screenshot -- -D warnings
 
   release:
     name: Release binary

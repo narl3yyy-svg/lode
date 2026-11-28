@@ -1,0 +1,31 @@
+[package]
+name = "lode-gui"
+description = "Lode desktop application"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.95"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "lode-gui"
+path = "src/main.rs"
+
+[dependencies]
+lode-core = { path = "../lode-core" }
+eframe = { version = "0.37", features = ["glow"] }
+# Bundled monochrome icon/emoji fonts (Lode uses them for UI icons).
+egui = { version = "0.37", features = ["monochrome_emoji_fonts"] }
+egui_extras = { version = "0.37", features = ["svg"] }
+rfd = "0.18"
+resvg = "0.50"
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+zeroize = "1.7"
+libc = "0.2"
+
+[features]
+# Developer aid: LODE_SHOT=out.png renders one frame to a PNG and exits
+# (LODE_SCENE=wizard:N|settings picks the screen). Not built by default.
+screenshot = []

@@ -1,0 +1,1829 @@
+//! The Lode desktop application.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
+use std::time::Duration;
+
+use eframe::egui::{self, Align, CornerRadius, Layout, Margin, RichText, Sense, Vec2};
+use zeroize::{Zeroize, Zeroizing};
+
+use lode::catalog::{Entry, Kind};
+use lode::crypto::{Credential, SecretKey};
+use lode::extract::Overwrite;
+
+use crate::config::{Config, ModeChoice, ThemeChoice};
+use crate::integrate;
+use crate::jobs::{self, Job, Opened, Outcome};
+use crate::theme::{self, human, palette};
+use crate::wizard::Wizard;
+
+/// How the program was started.
+#[derive(Debug, Clone)]
+pub enum Launch {
+    Normal,
+    Open(PathBuf),
+    Compress { files: Vec<PathBuf>, quick: bool, encrypt: bool },
+    ExtractHere(Vec<PathBuf>),
+    ExtractTo(Vec<PathBuf>),
+    Verify(PathBuf),
+}
+
+impl Launch {
+    /// Quick actions run in a small window without navigation.
+    pub fn compact(&self) -> bool {
+        matches!(
+            self,
+            Launch::Compress { quick: true, .. } | Launch::ExtractHere(_) | Launch::ExtractTo(_) | Launch::Verify(_)
+        )
+    }
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Page {
+    Create,
+    Archive,
+    Settings,
+}
+
+/// A unit of work, possibly queued (several archives from the right-click menu).
+#[derive(Clone)]
+enum Task {
+    Compress { inputs: Vec<PathBuf>, output: PathBuf },
+    Open(PathBuf, Purpose),
+}
+
+/// What to do once an archive is open.
+#[derive(Clone, PartialEq)]
+enum Purpose {
+    Browse,
+    ExtractHere,
+    ExtractTo(PathBuf),
+    Verify,
+}
+
+/// Re-run an extraction with a chosen overwrite policy.
+type RetryFn = Box<dyn Fn(&mut LodeApp, &egui::Context, Overwrite)>;
+/// A deferred state change produced while drawing a modal.
+type Action = Box<dyn FnOnce(&mut LodeApp, &egui::Context)>;
+
+enum Prompt {
+    Password { path: PathBuf, purpose: Purpose, input: Zeroizing<String>, error: Option<String>, pubkey_only: bool },
+    Exists { message: String, retry: RetryFn },
+}
+
+enum Picked {
+    Add(Vec<PathBuf>),
+    SaveAs(PathBuf),
+    OpenArchive(PathBuf),
+    ExtractInto(PathBuf, Vec<Entry>),
+    ExtractToFor(PathBuf),
+    KeyFile(PathBuf),
+}
+
+struct ResultView {
+    ok: bool,
+    title: String,
+    lines: Vec<String>,
+    show: Option<PathBuf>,
+    open: Option<PathBuf>,
+}
+
+#[derive(Clone)]
+struct Row {
+    name: String,
+    path: Vec<u8>,
+    is_dir: bool,
+    size: u64,
+    mtime: i64,
+}
+
+pub struct LodeApp {
+    cfg: Config,
+    compact: bool,
+    page: Page,
+    wizard: Option<Wizard>,
+
+    inputs: Vec<PathBuf>,
+    output: String,
+    output_auto: bool,
+    mode: ModeChoice,
+    recovery: f32,
+    encrypt: bool,
+    pw1: Zeroizing<String>,
+    pw2: Zeroizing<String>,
+    show_pw: bool,
+
+    opened: Option<Opened>,
+    dir: Vec<u8>,
+    selected: BTreeSet<Vec<u8>>,
+    search: String,
+    rows: Option<Vec<Row>>,
+    last_click: Option<(Vec<u8>, f64)>,
+
+    job: Option<Job>,
+    pending: Option<Purpose>,
+    pending_extract: Option<(PathBuf, Vec<Entry>)>,
+    open_after_extract: Option<PathBuf>,
+    result: Option<ResultView>,
+    prompt: Option<Prompt>,
+    picker: Option<Receiver<Picked>>,
+    queue: VecDeque<Task>,
+    key_file: Option<PathBuf>,
+    error: Option<String>,
+    integration_error: Option<String>,
+}
+
+fn ts_now() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+}
+
+fn apply_theme(ctx: &egui::Context, t: ThemeChoice) {
+    ctx.set_theme(match t {
+        ThemeChoice::System => egui::ThemePreference::System,
+        ThemeChoice::Light => egui::ThemePreference::Light,
+        ThemeChoice::Dark => egui::ThemePreference::Dark,
+    });
+}
+
+/// Display a path with the home directory shortened to `~`.
+fn tilde(p: &Path) -> String {
+    let home = crate::config::home();
+    match p.strip_prefix(&home) {
+        Ok(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => p.display().to_string(),
+    }
+}
+
+/// Inverse of [`tilde`] for paths the user typed.
+fn expand_tilde(s: &str) -> PathBuf {
+    if s == "~" {
+        crate::config::home()
+    } else if let Some(rest) = s.strip_prefix("~/") {
+        crate::config::home().join(rest)
+    } else {
+        PathBuf::from(s)
+    }
+}
+
+/// Percent-encode a path into a `file://` URI.
+fn file_uri(p: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut s = String::from("file://");
+    for &b in p.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) {
+            s.push(b as char);
+        } else {
+            s.push_str(&format!("%{b:02X}"));
+        }
+    }
+    s
+}
+
+/// Reveal a file in the file manager (selecting it), falling back to opening
+/// its folder.
+pub fn show_in_folder(p: &Path) {
+    let ok = std::process::Command::new("dbus-send")
+        .args([
+            "--session",
+            "--dest=org.freedesktop.FileManager1",
+            "--type=method_call",
+            "/org/freedesktop/FileManager1",
+            "org.freedesktop.FileManager1.ShowItems",
+            &format!("array:string:{}", file_uri(p)),
+            "string:",
+        ])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok {
+        let dir = if p.is_dir() { p } else { p.parent().unwrap_or(p) };
+        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+    }
+}
+
+fn preview_root() -> PathBuf {
+    std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| crate::config::home().join(".cache"))
+        .join("lode/preview")
+}
+
+/// Delete preview copies older than a day (in the background).
+fn prune_previews() {
+    std::thread::spawn(|| {
+        let Ok(rd) = std::fs::read_dir(preview_root()) else { return };
+        for e in rd.flatten() {
+            let old = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > Duration::from_secs(24 * 3600));
+            if old && e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()) {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    });
+}
+
+fn open_with_default_app(p: &Path) {
+    let _ = std::process::Command::new("xdg-open").arg(p).spawn();
+}
+
+fn pick(f: impl FnOnce() -> Option<Picked> + Send + 'static, ctx: &egui::Context) -> Receiver<Picked> {
+    let (tx, rx) = channel();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        if let Some(p) = f() {
+            let _ = tx.send(p);
+        }
+        ctx.request_repaint();
+    });
+    rx
+}
+
+impl LodeApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, launch: Launch) -> Self {
+        egui_extras::install_image_loaders(&cc.egui_ctx);
+        theme::install(&cc.egui_ctx);
+        let cfg = Config::load();
+        apply_theme(&cc.egui_ctx, cfg.theme);
+        let compact = launch.compact();
+        let wizard = (!cfg.wizard_done && matches!(launch, Launch::Normal)).then(|| Wizard::new(&cfg));
+        let mut app = Self {
+            mode: cfg.mode,
+            recovery: cfg.recovery_percent,
+            cfg,
+            compact,
+            page: Page::Create,
+            wizard,
+            inputs: Vec::new(),
+            output: String::new(),
+            output_auto: true,
+            encrypt: false,
+            pw1: Zeroizing::new(String::new()),
+            pw2: Zeroizing::new(String::new()),
+            show_pw: false,
+            opened: None,
+            dir: Vec::new(),
+            selected: BTreeSet::new(),
+            search: String::new(),
+            rows: None,
+            last_click: None,
+            job: None,
+            pending: None,
+            pending_extract: None,
+            open_after_extract: None,
+            result: None,
+            prompt: None,
+            picker: None,
+            queue: VecDeque::new(),
+            key_file: None,
+            error: None,
+            integration_error: None,
+        };
+        prune_previews();
+        let ctx = &cc.egui_ctx;
+        match launch {
+            Launch::Normal => {}
+            Launch::Open(p) => {
+                app.page = Page::Archive;
+                app.begin_open(ctx, p, Purpose::Browse);
+            }
+            Launch::Compress { files, quick, encrypt } => {
+                if quick {
+                    let output = jobs::suggest_output(&files);
+                    app.queue.push_back(Task::Compress { inputs: files, output });
+                } else {
+                    app.add_inputs(files);
+                    app.encrypt = encrypt;
+                }
+            }
+            Launch::ExtractHere(files) => {
+                for f in files {
+                    app.queue.push_back(Task::Open(f, Purpose::ExtractHere));
+                }
+            }
+            Launch::ExtractTo(files) => {
+                let first = files.first().cloned();
+                app.picker = Some(pick(
+                    move || {
+                        let mut d = rfd::FileDialog::new().set_title("Extract to");
+                        if let Some(dir) = first.as_ref().and_then(|f| f.parent()) {
+                            d = d.set_directory(dir);
+                        }
+                        d.pick_folder().map(Picked::ExtractToFor)
+                    },
+                    ctx,
+                ));
+                app.queue = files.into_iter().map(|f| Task::Open(f, Purpose::Browse)).collect();
+            }
+            Launch::Verify(p) => app.queue.push_back(Task::Open(p, Purpose::Verify)),
+        }
+        app
+    }
+
+    fn add_inputs(&mut self, files: Vec<PathBuf>) {
+        for f in files {
+            let f = std::fs::canonicalize(&f).unwrap_or(f);
+            if !self.inputs.contains(&f) {
+                self.inputs.push(f);
+            }
+        }
+        if self.output_auto && !self.inputs.is_empty() {
+            self.output = tilde(&jobs::suggest_output(&self.inputs));
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Actions
+
+    fn start_task(&mut self, ctx: &egui::Context, t: Task) {
+        match t {
+            Task::Compress { inputs, output } => {
+                let opts = lode::writer::WriteOptions {
+                    codec: lode::codec::CodecSettings { mode: self.cfg.mode.to_mode(), zstd_level: None },
+                    recovery_ppm: self.cfg.recovery_ppm(),
+                    ..Default::default()
+                };
+                self.job = Some(jobs::create(ctx, inputs, output, opts));
+            }
+            Task::Open(p, purpose) => self.begin_open(ctx, p, purpose),
+        }
+    }
+
+    fn begin_open(&mut self, ctx: &egui::Context, path: PathBuf, purpose: Purpose) {
+        match lode::reader::probe(&path) {
+            Ok(h) if h.encrypted() => {
+                let pubkey_only = !h.slots.iter().any(|s| s.kind_name() == "password");
+                self.prompt = Some(Prompt::Password {
+                    path,
+                    purpose,
+                    input: Zeroizing::new(String::new()),
+                    error: None,
+                    pubkey_only,
+                });
+            }
+            Ok(_) => {
+                self.pending = Some(purpose);
+                self.job = Some(jobs::open(ctx, path, Vec::new()));
+            }
+            Err(e) => self.fail(format!("Cannot open {}: {e}", path.display())),
+        }
+    }
+
+    fn fail(&mut self, msg: String) {
+        self.result = Some(ResultView {
+            ok: false,
+            title: "Something went wrong".into(),
+            lines: vec![msg],
+            show: None,
+            open: None,
+        });
+    }
+
+    fn create_clicked(&mut self, ctx: &egui::Context) {
+        let mut out = expand_tilde(self.output.trim());
+        if out.as_os_str().is_empty() {
+            self.error = Some("Choose where to save the archive.".into());
+            return;
+        }
+        if out.extension().is_none_or(|e| e != "lode") {
+            out.set_extension("lode");
+        }
+        if out.symlink_metadata().is_ok() {
+            self.error = Some(format!("{} already exists. Choose another name.", out.display()));
+            return;
+        }
+        let mut opts = lode::writer::WriteOptions {
+            codec: lode::codec::CodecSettings { mode: self.mode.to_mode(), zstd_level: None },
+            recovery_ppm: (self.recovery.clamp(0.0, 50.0) * 10_000.0).round() as u32,
+            ..Default::default()
+        };
+        if self.encrypt {
+            if self.pw1.is_empty() {
+                self.error = Some("Enter a password, or turn encryption off.".into());
+                return;
+            }
+            if *self.pw1 != *self.pw2 {
+                self.error = Some("The passwords do not match.".into());
+                return;
+            }
+            opts.passwords.push(Zeroizing::new(self.pw1.as_bytes().to_vec()));
+        }
+        self.error = None;
+        self.job = Some(jobs::create(ctx, self.inputs.clone(), out, opts));
+    }
+
+    fn extract_entries(&mut self, ctx: &egui::Context, dest: PathBuf, entries: Vec<Entry>, overwrite: Overwrite) {
+        let Some(o) = &self.opened else { return };
+        self.pending_extract = Some((dest.clone(), entries.clone()));
+        self.job = Some(jobs::extract(ctx, Arc::clone(&o.archive), entries, o.view.clone(), dest, overwrite));
+    }
+
+    fn selected_entries(&self) -> Vec<Entry> {
+        let Some(o) = &self.opened else { return Vec::new() };
+        o.view
+            .iter()
+            .filter(|e| {
+                self.selected
+                    .iter()
+                    .any(|s| e.path == *s || (e.path.starts_with(s) && e.path.get(s.len()) == Some(&b'/')))
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn handle_outcome(&mut self, ctx: &egui::Context, out: Outcome) {
+        let compact = self.compact;
+        match out {
+            Outcome::Created { path, summary } => {
+                self.cfg.add_recent(path.clone());
+                self.pw1.zeroize();
+                self.pw2.zeroize();
+                let ratio = if summary.archive_bytes > 0 {
+                    summary.input_bytes as f64 / summary.archive_bytes as f64
+                } else {
+                    0.0
+                };
+                let mut lines = vec![
+                    format!("{} files and {} folders", summary.files, summary.dirs),
+                    format!("{} → {}  ({ratio:.2}:1)", human(summary.input_bytes), human(summary.archive_bytes)),
+                ];
+                if summary.dedup_bytes > 0 {
+                    lines.push(format!("{} of duplicate data stored only once", human(summary.dedup_bytes)));
+                }
+                if summary.recovery_bytes > 0 {
+                    lines.push(format!("Protected by {} of recovery data", human(summary.recovery_bytes)));
+                }
+                for w in summary.warnings.iter().take(5) {
+                    lines.push(format!("⚠ {w}"));
+                }
+                self.result = Some(ResultView {
+                    ok: true,
+                    title: format!("Created {}", jobs::file_name(&path)),
+                    lines,
+                    show: Some(path.clone()),
+                    open: Some(path),
+                });
+                if !compact {
+                    self.inputs.clear();
+                    self.output.clear();
+                    self.output_auto = true;
+                }
+            }
+            Outcome::Opened(o) => {
+                let purpose = self.pending.take().unwrap_or(Purpose::Browse);
+                self.cfg.add_recent(o.path.clone());
+                match purpose {
+                    Purpose::Browse if !compact => {
+                        self.opened = Some(*o);
+                        self.dir.clear();
+                        self.selected.clear();
+                        self.search.clear();
+                        self.rows = None;
+                        self.page = Page::Archive;
+                    }
+                    Purpose::Browse => {
+                        // Compact windows have no browser; open the full app.
+                        let _ = std::process::Command::new(integrate::current_exe()).arg("open").arg(&o.path).spawn();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Purpose::ExtractHere => {
+                        let dest = jobs::extract_here_dest(&o.path, &o.view);
+                        let all = o.view.clone();
+                        self.opened = Some(*o);
+                        self.extract_entries(ctx, dest, all, Overwrite::Never);
+                    }
+                    Purpose::ExtractTo(dest) => {
+                        let all = o.view.clone();
+                        self.opened = Some(*o);
+                        self.extract_entries(ctx, dest, all, Overwrite::Never);
+                    }
+                    Purpose::Verify => {
+                        let a = Arc::clone(&o.archive);
+                        self.opened = Some(*o);
+                        self.job = Some(jobs::verify(ctx, a));
+                    }
+                }
+            }
+            Outcome::Extracted { dest, report } => {
+                self.pending_extract = None;
+                if let Some(file) = self.open_after_extract.take() {
+                    open_with_default_app(&file);
+                    return;
+                }
+                let mut lines = vec![format!(
+                    "{} files, {} folders, {} links ({})",
+                    report.files,
+                    report.dirs,
+                    report.links,
+                    human(report.bytes)
+                )];
+                if report.skipped > 0 {
+                    lines.push(format!("Skipped {} existing file(s)", report.skipped));
+                }
+                for w in report.warnings.iter().take(5) {
+                    lines.push(format!("⚠ {w}"));
+                }
+                self.result = Some(ResultView {
+                    ok: true,
+                    title: "Extraction complete".into(),
+                    lines,
+                    show: Some(dest),
+                    open: None,
+                });
+            }
+            Outcome::Verified { problems, physical_note, bytes } => {
+                let ok = problems.is_empty() && physical_note.is_none();
+                let mut lines = Vec::new();
+                if ok {
+                    lines.push(format!(
+                        "Every file was read, decompressed and checked against its checksum: {} verified.",
+                        human(bytes)
+                    ));
+                } else {
+                    if let Some(n) = physical_note {
+                        lines.push(n);
+                    }
+                    lines.extend(problems.into_iter().take(8));
+                    lines.push("Use Repair to fix damage with the recovery data.".into());
+                }
+                self.result = Some(ResultView {
+                    ok,
+                    title: if ok { "The archive is healthy".into() } else { "Damage found".into() },
+                    lines,
+                    show: None,
+                    open: None,
+                });
+            }
+            Outcome::Repaired { message, ok } => {
+                self.result = Some(ResultView {
+                    ok,
+                    title: if ok { "Repair finished".into() } else { "Repair incomplete".into() },
+                    lines: vec![message],
+                    show: None,
+                    open: None,
+                });
+            }
+            Outcome::Exists { message } => {
+                let (dest, entries) = self.pending_extract.take().unwrap_or_default();
+                self.prompt = Some(Prompt::Exists {
+                    message,
+                    retry: Box::new(move |app, ctx, ow| app.extract_entries(ctx, dest.clone(), entries.clone(), ow)),
+                });
+                return; // keep the prompt open
+            }
+            Outcome::WrongPassword => {
+                if let Some(Prompt::Password { error, input, .. }) = &mut self.prompt {
+                    *error = Some("Wrong password or key. Try again.".into());
+                    input.zeroize();
+                    input.clear();
+                }
+                return;
+            }
+            Outcome::Cancelled => {
+                self.result =
+                    Some(ResultView { ok: false, title: "Cancelled".into(), lines: vec![], show: None, open: None });
+            }
+            Outcome::Failed(msg) => self.fail(msg),
+        }
+        self.prompt = None;
+    }
+
+    // -----------------------------------------------------------------------
+    // Frame
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        if let Some(job) = &self.job {
+            if let Some(out) = job.poll() {
+                self.job = None;
+                let is_wrong_pw = matches!(out, Outcome::WrongPassword);
+                self.handle_outcome(ctx, out);
+                if is_wrong_pw {
+                    return;
+                }
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
+        if let Some(rx) = &self.picker {
+            let got = match rx.try_recv() {
+                Ok(p) => Some(p),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    // The dialog was cancelled.
+                    self.picker = None;
+                    if self.compact {
+                        self.queue.retain(|t| !matches!(t, Task::Open(_, Purpose::Browse)));
+                    }
+                    None
+                }
+            };
+            if let Some(p) = got {
+                self.picker = None;
+                match p {
+                    Picked::Add(files) => self.add_inputs(files),
+                    Picked::SaveAs(mut p) => {
+                        if p.extension().is_none_or(|e| e != "lode") {
+                            p.set_extension("lode");
+                        }
+                        self.output = tilde(&p);
+                        self.output_auto = false;
+                    }
+                    Picked::OpenArchive(p) => self.begin_open(ctx, p, Purpose::Browse),
+                    Picked::ExtractInto(dest, entries) => self.extract_entries(ctx, dest, entries, Overwrite::Never),
+                    Picked::ExtractToFor(dest) => {
+                        // Right-click "Extract to…": remember the destination
+                        // for each queued archive.
+                        self.queue = self
+                            .queue
+                            .drain(..)
+                            .map(|t| match t {
+                                Task::Open(p, _) => Task::Open(p, Purpose::ExtractTo(dest.clone())),
+                                t => t,
+                            })
+                            .collect();
+                    }
+                    Picked::KeyFile(p) => self.key_file = Some(p),
+                }
+            }
+        }
+        // Run queued quick tasks one at a time.
+        let busy = self.job.is_some() || self.prompt.is_some() || self.picker.is_some();
+        let failed = self.result.as_ref().is_some_and(|r| !r.ok);
+        if !busy && !failed && (self.result.is_none() || self.compact) {
+            if let Some(t) = self.queue.pop_front() {
+                if self.compact {
+                    self.result = None;
+                }
+                self.start_task(ctx, t);
+            }
+        }
+    }
+
+    fn handle_drops(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        if dropped.is_empty() || self.compact || self.wizard.is_some() || self.job.is_some() {
+            return;
+        }
+        if dropped.len() == 1 && dropped[0].extension().is_some_and(|e| e == "lode") && self.inputs.is_empty() {
+            self.begin_open(ctx, dropped[0].clone(), Purpose::Browse);
+        } else {
+            self.page = Page::Create;
+            self.add_inputs(dropped);
+        }
+    }
+}
+
+impl eframe::App for LodeApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        #[cfg(feature = "screenshot")]
+        self.screenshot_hook(&ctx);
+        self.poll(&ctx);
+        self.handle_drops(&ctx);
+        let p = palette(&ctx);
+
+        if let Some(w) = &mut self.wizard {
+            if let Some(done) = w.show(ui, &mut self.cfg) {
+                self.integration_error = done.err();
+                self.mode = self.cfg.mode;
+                self.recovery = self.cfg.recovery_percent;
+                self.wizard = None;
+            }
+            return;
+        }
+
+        if self.compact {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(p.bg).inner_margin(Margin::same(18)))
+                .show(ui, |ui| self.compact_ui(ui));
+            self.prompt_modal(&ctx);
+            return;
+        }
+
+        egui::Panel::left("nav")
+            .exact_size(212.0)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE.fill(p.sidebar).inner_margin(Margin::symmetric(12, 16)))
+            .show(ui, |ui| self.sidebar(ui));
+
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(p.bg).inner_margin(Margin::symmetric(28, 22))).show(
+            ui,
+            |ui| match self.page {
+                Page::Create => self.create_page(ui),
+                Page::Archive => self.archive_page(ui),
+                Page::Settings => self.settings_page(ui),
+            },
+        );
+
+        self.job_modal(&ctx);
+        self.prompt_modal(&ctx);
+        self.result_modal(&ctx);
+    }
+}
+
+#[cfg(feature = "screenshot")]
+impl LodeApp {
+    fn screenshot_hook(&mut self, ctx: &egui::Context) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static FRAME: AtomicU32 = AtomicU32::new(0);
+        let Ok(out) = std::env::var("LODE_SHOT") else { return };
+        let n = FRAME.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            match std::env::var("LODE_SCENE").unwrap_or_default().as_str() {
+                "settings" => self.page = Page::Settings,
+                "archive-empty" => self.page = Page::Archive,
+                s if s.starts_with("wizard:") => {
+                    let mut w = Wizard::new(&self.cfg);
+                    w.set_step(s[7..].parse().unwrap_or(0));
+                    self.wizard = Some(w);
+                }
+                _ => {}
+            }
+        }
+        if let Ok(dest) = std::env::var("LODE_TEST_EXTRACT_TO") {
+            static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if self.job.is_none() && !DONE.load(Ordering::SeqCst) {
+                if let Some(all) = self.opened.as_ref().map(|o| o.view.clone()) {
+                    DONE.store(true, Ordering::SeqCst);
+                    self.extract_entries(ctx, PathBuf::from(dest), all, Overwrite::Never);
+                }
+            }
+        }
+        if n == 40 {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| {
+                let (w, h) = (img.size[0] as u32, img.size[1] as u32);
+                if let Some(mut pix) = resvg::tiny_skia::Pixmap::new(w, h) {
+                    for (dst, c) in pix.pixels_mut().iter_mut().zip(img.pixels.iter()) {
+                        *dst = resvg::tiny_skia::ColorU8::from_rgba(c.r(), c.g(), c.b(), c.a()).premultiply();
+                    }
+                    let _ = pix.save_png(&out);
+                }
+                std::process::exit(0);
+            })));
+        }
+        ctx.request_repaint();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Views
+
+impl LodeApp {
+    fn sidebar(&mut self, ui: &mut egui::Ui) {
+        let p = palette(ui.ctx());
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::Image::new(egui::include_image!("../../../assets/lode.svg")).fit_to_exact_size(Vec2::splat(34.0)),
+            );
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.label(RichText::new("Lode").size(19.0).strong());
+                ui.label(RichText::new("Archive manager").size(11.5).color(p.muted));
+            });
+        });
+        ui.add_space(22.0);
+        if theme::nav_item(ui, "➕", "Create archive", self.page == Page::Create).clicked() {
+            self.page = Page::Create;
+        }
+        let label = match &self.opened {
+            Some(o) => jobs::file_name(&o.path),
+            None => "Open archive".into(),
+        };
+        if theme::nav_item(ui, "📦", &label, self.page == Page::Archive).clicked() {
+            self.page = Page::Archive;
+        }
+        if theme::nav_item(ui, "⚙", "Settings", self.page == Page::Settings).clicked() {
+            self.page = Page::Settings;
+        }
+        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+            ui.label(RichText::new(format!("Lode {}", env!("CARGO_PKG_VERSION"))).size(11.5).color(p.muted));
+        });
+    }
+
+    fn create_page(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let p = palette(&ctx);
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    theme::h1(ui, "Create archive");
+                    theme::muted(ui, "Pack files and folders into a compressed, verifiable .lode archive.");
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let ready = !self.inputs.is_empty() && self.job.is_none();
+                    if theme::primary(ui, "Create archive", ready).clicked() {
+                        self.create_clicked(&ctx);
+                    }
+                });
+            });
+            if let Some(e) = &self.error {
+                ui.label(RichText::new(e).color(p.danger));
+            }
+            ui.add_space(8.0);
+
+            theme::card(ui, |ui| {
+                let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+                let zone_h = if self.inputs.is_empty() { 150.0 } else { 84.0 };
+                let resp = theme::drop_zone(ui, zone_h, hovering, |ui| {
+                    ui.add_space(if self.inputs.is_empty() { 26.0 } else { 6.0 });
+                    ui.label(RichText::new("⬇").size(if self.inputs.is_empty() { 30.0 } else { 18.0 }).color(p.accent));
+                    ui.label(RichText::new("Drop files and folders here").strong());
+                    ui.label(RichText::new("or click to choose files").size(12.5).color(p.muted));
+                });
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && self.picker.is_none() {
+                    self.picker = Some(pick(
+                        || rfd::FileDialog::new().set_title("Add files").pick_files().map(Picked::Add),
+                        &ctx,
+                    ));
+                }
+                ui.horizontal(|ui| {
+                    if theme::secondary(ui, "+  Add files").clicked() && self.picker.is_none() {
+                        self.picker = Some(pick(
+                            || rfd::FileDialog::new().set_title("Add files").pick_files().map(Picked::Add),
+                            &ctx,
+                        ));
+                    }
+                    if theme::secondary(ui, "+  Add folder").clicked() && self.picker.is_none() {
+                        self.picker = Some(pick(
+                            || rfd::FileDialog::new().set_title("Add folders").pick_folders().map(Picked::Add),
+                            &ctx,
+                        ));
+                    }
+                    if !self.inputs.is_empty() {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.add(egui::Button::new(RichText::new("Clear").color(p.muted)).frame(false)).clicked() {
+                                self.inputs.clear();
+                                if self.output_auto {
+                                    self.output.clear();
+                                }
+                            }
+                            theme::muted(ui, format!("{} item(s)", self.inputs.len()));
+                        });
+                    }
+                });
+                let mut remove = None;
+                for (i, f) in self.inputs.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(20.0, 20.0), Sense::hover());
+                        theme::paint_file_icon(ui.painter(), r.center(), f.is_dir(), p.gold);
+                        ui.label(RichText::new(jobs::file_name(f)).strong());
+                        let parent = f.parent().map(tilde).unwrap_or_default();
+                        let room = (ui.available_width() - 30.0).max(20.0);
+                        ui.allocate_ui_with_layout(Vec2::new(room, 20.0), Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(egui::Label::new(RichText::new(parent).color(p.muted).size(12.5)).truncate());
+                        });
+                        if ui
+                            .add(egui::Button::new(RichText::new("✖").color(p.muted)).frame(false))
+                            .on_hover_text("Remove")
+                            .clicked()
+                        {
+                            remove = Some(i);
+                        }
+                    });
+                }
+                if let Some(i) = remove {
+                    self.inputs.remove(i);
+                    if self.output_auto && !self.inputs.is_empty() {
+                        self.output = tilde(&jobs::suggest_output(&self.inputs));
+                    }
+                }
+            });
+            ui.add_space(4.0);
+
+            theme::card(ui, |ui| {
+                theme::h2(ui, "Options");
+                ui.add_space(4.0);
+                egui::Grid::new("opts").num_columns(2).spacing([18.0, 14.0]).show(ui, |ui| {
+                    ui.label("Save as");
+                    ui.horizontal(|ui| {
+                        let w = (ui.available_width() - 110.0).max(200.0);
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.output).desired_width(w).hint_text("archive.lode"),
+                            )
+                            .changed()
+                        {
+                            self.output_auto = false;
+                        }
+                        if theme::secondary(ui, "Browse…").clicked() && self.picker.is_none() {
+                            let start = expand_tilde(&self.output);
+                            self.picker = Some(pick(
+                                move || {
+                                    let mut d = rfd::FileDialog::new()
+                                        .set_title("Save archive as")
+                                        .add_filter("Lode archive", &["lode"]);
+                                    if let Some(dir) = start.parent().filter(|d| d.is_dir()) {
+                                        d = d.set_directory(dir);
+                                    }
+                                    if let Some(n) = start.file_name() {
+                                        d = d.set_file_name(n.to_string_lossy());
+                                    }
+                                    d.save_file().map(Picked::SaveAs)
+                                },
+                                &ctx,
+                            ));
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("Compression");
+                    ui.vertical(|ui| {
+                        theme::segmented(
+                            ui,
+                            &mut self.mode,
+                            &[
+                                (ModeChoice::Fast, "Fast"),
+                                (ModeChoice::Balanced, "Balanced"),
+                                (ModeChoice::Smallest, "Smallest"),
+                            ],
+                        );
+                        theme::muted(ui, self.mode.describe());
+                    });
+                    ui.end_row();
+
+                    ui.label("Recovery data");
+                    ui.vertical(|ui| {
+                        ui.add(egui::Slider::new(&mut self.recovery, 0.0..=20.0).step_by(0.5).suffix(" %"));
+                        theme::muted(
+                            ui,
+                            if self.recovery > 0.0 {
+                                format!("Damage up to about {:.1} % of the archive can be repaired.", self.recovery)
+                            } else {
+                                "No recovery data. Damage can be detected but not repaired.".into()
+                            },
+                        );
+                    });
+                    ui.end_row();
+
+                    ui.label("Encryption");
+                    ui.vertical(|ui| {
+                        theme::switch_row(
+                            ui,
+                            &mut self.encrypt,
+                            "Protect with a password",
+                            "File names and contents are encrypted.",
+                        );
+                        if self.encrypt {
+                            ui.add_space(4.0);
+                            let w = 300.0;
+                            ui.add(
+                                egui::TextEdit::singleline(&mut *self.pw1)
+                                    .password(!self.show_pw)
+                                    .hint_text("Password")
+                                    .desired_width(w),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut *self.pw2)
+                                    .password(!self.show_pw)
+                                    .hint_text("Repeat password")
+                                    .desired_width(w),
+                            );
+                            theme::strength_bar(ui, &self.pw1);
+                            ui.checkbox(&mut self.show_pw, "Show password");
+                            if !self.pw2.is_empty() && *self.pw1 != *self.pw2 {
+                                ui.label(RichText::new("Passwords do not match").color(p.danger).size(12.5));
+                            }
+                            theme::muted(ui, "There is no way to recover a forgotten password.");
+                        }
+                    });
+                    ui.end_row();
+                });
+            });
+        });
+    }
+
+    fn rows(&mut self) -> Vec<Row> {
+        if let Some(r) = &self.rows {
+            return r.clone();
+        }
+        let Some(o) = &self.opened else { return Vec::new() };
+        let q = self.search.trim().to_lowercase();
+        let mut map: BTreeMap<(bool, String), Row> = BTreeMap::new();
+        for e in &o.view {
+            if !q.is_empty() {
+                let s = e.path_lossy();
+                if s.to_lowercase().contains(&q) {
+                    map.insert(
+                        (e.kind() != Kind::Dir, s.clone()),
+                        Row {
+                            name: s,
+                            path: e.path.clone(),
+                            is_dir: e.kind() == Kind::Dir,
+                            size: e.size,
+                            mtime: e.mtime.sec,
+                        },
+                    );
+                }
+                continue;
+            }
+            let rest: &[u8] = if self.dir.is_empty() {
+                &e.path
+            } else if e.path.starts_with(&self.dir) && e.path.get(self.dir.len()) == Some(&b'/') {
+                &e.path[self.dir.len() + 1..]
+            } else {
+                continue;
+            };
+            let (first, deeper) = match rest.iter().position(|&b| b == b'/') {
+                Some(i) => (&rest[..i], true),
+                None => (rest, false),
+            };
+            let name = String::from_utf8_lossy(first).into_owned();
+            let mut path = self.dir.clone();
+            if !path.is_empty() {
+                path.push(b'/');
+            }
+            path.extend_from_slice(first);
+            let is_dir = deeper || e.kind() == Kind::Dir;
+            let row = map.entry((!is_dir, name.clone())).or_insert(Row { name, path, is_dir, size: 0, mtime: 0 });
+            if e.kind() == Kind::File {
+                row.size += e.size;
+            }
+            if !deeper {
+                row.mtime = e.mtime.sec;
+            }
+        }
+        let v: Vec<Row> = map.into_values().collect();
+        self.rows = Some(v.clone());
+        v
+    }
+
+    fn archive_page(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let p = palette(&ctx);
+        if self.opened.is_none() {
+            theme::h1(ui, "Open archive");
+            theme::muted(ui, "Browse, extract, verify and repair .lode archives.");
+            ui.add_space(8.0);
+            theme::card(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(10.0);
+                    ui.add(
+                        egui::Image::new(egui::include_image!("../../../assets/lode.svg"))
+                            .fit_to_exact_size(Vec2::splat(72.0)),
+                    );
+                    ui.add_space(6.0);
+                    if theme::primary(ui, "Open an archive…", self.picker.is_none()).clicked() {
+                        self.picker = Some(pick(
+                            || {
+                                rfd::FileDialog::new()
+                                    .set_title("Open archive")
+                                    .add_filter("Lode archive", &["lode"])
+                                    .pick_file()
+                                    .map(Picked::OpenArchive)
+                            },
+                            &ctx,
+                        ));
+                    }
+                    theme::muted(ui, "or drop a .lode file on this window");
+                    ui.add_space(6.0);
+                });
+            });
+            let recent: Vec<PathBuf> = self.cfg.recent.iter().filter(|r| r.exists()).cloned().collect();
+            if !recent.is_empty() {
+                ui.add_space(6.0);
+                theme::card(ui, |ui| {
+                    theme::h2(ui, "Recent");
+                    for r in recent {
+                        let resp = ui
+                            .add(
+                                egui::Button::new(RichText::new(format!("📦  {}", r.display())).color(p.text))
+                                    .frame(false),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if resp.clicked() {
+                            self.begin_open(&ctx, r, Purpose::Browse);
+                        }
+                    }
+                });
+            }
+            return;
+        }
+
+        // Header
+        let (name, path, encrypted, recovery, protected, stats, gens, gen_sel, total, count) = {
+            let o = self.opened.as_ref().unwrap();
+            let a = &o.archive;
+            let t = a.trailer();
+            (
+                jobs::file_name(&o.path),
+                o.path.clone(),
+                a.header().encrypted(),
+                t.recovery_len,
+                t.protected_len,
+                a.stats(),
+                a.index().generations.iter().map(|g| (g.number, g.label.clone(), g.replace)).collect::<Vec<_>>(),
+                o.generation,
+                o.view.iter().filter(|e| e.kind() == Kind::File).map(|e| e.size).sum::<u64>(),
+                o.view.len(),
+            )
+        };
+        let file_len = self.opened.as_ref().map(|o| o.archive.file_len()).unwrap_or(0);
+        theme::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::Image::new(egui::include_image!("../../../assets/lode.svg"))
+                        .fit_to_exact_size(Vec2::splat(46.0)),
+                );
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.label(RichText::new(&name).size(19.0).strong());
+                    theme::muted(
+                        ui,
+                        format!(
+                            "{count} items · {} of data · {} on disk{}",
+                            human(total),
+                            human(file_len),
+                            if file_len > 0 && total > 0 {
+                                format!(" · {:.2}:1", total as f64 / file_len as f64)
+                            } else {
+                                String::new()
+                            }
+                        ),
+                    );
+                    ui.horizontal(|ui| {
+                        if encrypted {
+                            theme::badge(ui, "🔒 Encrypted", p.gold);
+                        }
+                        if recovery > 0 {
+                            theme::badge(
+                                ui,
+                                &format!("🛡 Recovery {:.1} %", recovery as f64 * 100.0 / protected.max(1) as f64),
+                                p.accent,
+                            );
+                        } else {
+                            theme::badge(ui, "No recovery data", p.muted);
+                        }
+                        if total > stats.unique_bytes {
+                            theme::badge(
+                                ui,
+                                &format!("♻ Deduplication saved {}", human(total - stats.unique_bytes)),
+                                p.muted,
+                            );
+                        }
+                    });
+                });
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    if ui
+                        .add(egui::Button::new(RichText::new("✖").color(p.muted)).frame(false))
+                        .on_hover_text("Close archive")
+                        .clicked()
+                    {
+                        self.opened = None;
+                        self.rows = None;
+                    }
+                });
+            });
+        });
+        if self.opened.is_none() {
+            return;
+        }
+
+        // Toolbar
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            let sel = self.selected.len();
+            if theme::primary(ui, "Extract all…", self.job.is_none()).clicked() && self.picker.is_none() {
+                let entries = self.opened.as_ref().unwrap().view.clone();
+                let start = path.parent().map(Path::to_path_buf);
+                self.picker = Some(pick(
+                    move || {
+                        let mut d = rfd::FileDialog::new().set_title("Extract to");
+                        if let Some(s) = start {
+                            d = d.set_directory(s);
+                        }
+                        d.pick_folder().map(|dest| Picked::ExtractInto(dest, entries))
+                    },
+                    &ctx,
+                ));
+            }
+            if sel > 0 && theme::secondary(ui, &format!("Extract selected ({sel})…")).clicked() && self.picker.is_none()
+            {
+                let entries = self.selected_entries();
+                let start = path.parent().map(Path::to_path_buf);
+                self.picker = Some(pick(
+                    move || {
+                        let mut d = rfd::FileDialog::new().set_title("Extract selected to");
+                        if let Some(s) = start {
+                            d = d.set_directory(s);
+                        }
+                        d.pick_folder().map(|dest| Picked::ExtractInto(dest, entries))
+                    },
+                    &ctx,
+                ));
+            }
+            if theme::secondary(ui, "✔ Verify").clicked() {
+                let a = Arc::clone(&self.opened.as_ref().unwrap().archive);
+                self.job = Some(jobs::verify(&ctx, a));
+            }
+            if recovery > 0 && theme::secondary(ui, "🛠 Repair").clicked() {
+                self.job = Some(jobs::repair(&ctx, path.clone()));
+            }
+            if gens.len() > 1 {
+                let current = gen_sel.unwrap_or_else(|| gens.last().map(|g| g.0).unwrap_or(1));
+                let mut chosen = current;
+                egui::ComboBox::from_id_salt("gen").selected_text(format!("Version {current}")).show_ui(ui, |ui| {
+                    for (n, label, snap) in gens.iter().rev() {
+                        let text = format!(
+                            "Version {n}{}{}",
+                            if *snap { " · snapshot" } else { "" },
+                            if label.is_empty() { String::new() } else { format!(" · {label}") }
+                        );
+                        ui.selectable_value(&mut chosen, *n, text);
+                    }
+                });
+                if chosen != current {
+                    let o = self.opened.as_mut().unwrap();
+                    match o.archive.view(Some(chosen)) {
+                        Ok(v) => {
+                            o.view = v;
+                            o.generation = Some(chosen);
+                            self.rows = None;
+                            self.selected.clear();
+                            self.dir.clear();
+                        }
+                        Err(e) => self.fail(e.to_string()),
+                    }
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add(egui::TextEdit::singleline(&mut self.search).hint_text("🔍 Search").desired_width(220.0))
+                    .changed()
+                {
+                    self.rows = None;
+                }
+            });
+        });
+
+        // Breadcrumb
+        if self.search.trim().is_empty() {
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new(RichText::new("🏠").color(p.accent)).frame(false)).clicked() {
+                    self.dir.clear();
+                    self.rows = None;
+                }
+                let dir = self.dir.clone();
+                let comps: Vec<&[u8]> = if dir.is_empty() { vec![] } else { dir.split(|&b| b == b'/').collect() };
+                for (i, c) in comps.iter().enumerate() {
+                    ui.label(RichText::new("›").color(p.muted));
+                    let last = i + 1 == comps.len();
+                    let t = RichText::new(String::from_utf8_lossy(c)).color(if last { p.text } else { p.accent });
+                    if ui.add(egui::Button::new(t).frame(false)).clicked() && !last {
+                        self.dir = comps[..=i].join(&b'/');
+                        self.rows = None;
+                    }
+                }
+            });
+        }
+
+        // Listing
+        let rows = self.rows();
+        theme::card(ui, |ui| {
+            let row_h = 30.0;
+            {
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), Sense::hover());
+                let f = egui::FontId::proportional(12.5);
+                let painter = ui.painter();
+                painter.text(
+                    rect.left_center() + Vec2::new(32.0, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    "Name",
+                    f.clone(),
+                    p.muted,
+                );
+                painter.text(
+                    egui::pos2(rect.right() - 160.0, rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    "Size",
+                    f.clone(),
+                    p.muted,
+                );
+                painter.text(
+                    egui::pos2(rect.right() - 8.0, rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    "Modified",
+                    f,
+                    p.muted,
+                );
+            }
+            ui.separator();
+            if rows.is_empty() {
+                ui.add_space(10.0);
+                theme::muted(
+                    ui,
+                    if self.search.is_empty() { "This folder is empty." } else { "Nothing matches your search." },
+                );
+                return;
+            }
+            let mut enter: Option<Vec<u8>> = None;
+            let mut open_file: Option<Vec<u8>> = None;
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, row_h, rows.len(), |ui, range| {
+                for r in &rows[range] {
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::click());
+                    let selected = self.selected.contains(&r.path);
+                    let painter = ui.painter();
+                    if selected {
+                        painter.rect_filled(rect, CornerRadius::same(6), p.accent.linear_multiply(0.22));
+                    } else if resp.hovered() {
+                        painter.rect_filled(rect, CornerRadius::same(6), p.card_hover);
+                    }
+                    theme::paint_file_icon(
+                        painter,
+                        rect.left_center() + Vec2::new(16.0, 0.0),
+                        r.is_dir,
+                        if r.is_dir { p.gold } else { p.muted },
+                    );
+                    let name_w = rect.width() - 290.0;
+                    let galley =
+                        painter.layout(r.name.clone(), egui::FontId::proportional(14.0), p.text, name_w.max(60.0));
+                    let pos = rect.left_center() + Vec2::new(32.0, -galley.size().y / 2.0);
+                    painter
+                        .with_clip_rect(egui::Rect::from_min_size(rect.min, Vec2::new(name_w + 30.0, rect.height())))
+                        .galley(pos, galley, p.text);
+                    if !r.is_dir || r.size > 0 {
+                        painter.text(
+                            egui::pos2(rect.right() - 160.0, rect.center().y),
+                            egui::Align2::RIGHT_CENTER,
+                            human(r.size),
+                            egui::FontId::proportional(13.0),
+                            p.muted,
+                        );
+                    }
+                    if r.mtime != 0 {
+                        painter.text(
+                            egui::pos2(rect.right() - 8.0, rect.center().y),
+                            egui::Align2::RIGHT_CENTER,
+                            crate::local_time(r.mtime),
+                            egui::FontId::proportional(13.0),
+                            p.muted,
+                        );
+                    }
+                    if resp.clicked() {
+                        let now = ts_now();
+                        let double = self.last_click.as_ref().is_some_and(|(pth, t)| *pth == r.path && now - t < 0.4);
+                        self.last_click = Some((r.path.clone(), now));
+                        let ctrl = ui.input(|i| i.modifiers.command);
+                        if double {
+                            if r.is_dir {
+                                enter = Some(r.path.clone());
+                            } else {
+                                open_file = Some(r.path.clone());
+                            }
+                        } else if ctrl {
+                            if !self.selected.remove(&r.path) {
+                                self.selected.insert(r.path.clone());
+                            }
+                        } else {
+                            self.selected.clear();
+                            self.selected.insert(r.path.clone());
+                        }
+                    }
+                }
+            });
+            if let Some(d) = enter {
+                self.dir = d;
+                self.search.clear();
+                self.rows = None;
+                self.selected.clear();
+            }
+            if let Some(f) = open_file {
+                self.preview(&ctx, f);
+            }
+        });
+    }
+
+    /// Double-click on a file: extract it to a private cache folder and open
+    /// it with the default application.
+    fn preview(&mut self, ctx: &egui::Context, path: Vec<u8>) {
+        let Some(o) = &self.opened else { return };
+        let Some(e) = o.view.iter().find(|e| e.path == path).cloned() else { return };
+        // Only regular files: opening a symlink could reach outside the archive.
+        if !matches!(e.kind(), Kind::File | Kind::Hardlink) {
+            return;
+        }
+        let cache = preview_root().join(format!("{}-{}", std::process::id(), ts_now() as u64));
+        let mut single = e.clone();
+        let name = e.path.rsplit(|&b| b == b'/').next().unwrap_or(&e.path).to_vec();
+        single.path = name.clone();
+        let target = cache.join(String::from_utf8_lossy(&name).into_owned());
+        self.open_after_extract = Some(target);
+        self.extract_entries(ctx, cache, vec![single], Overwrite::Never);
+    }
+
+    fn settings_page(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let p = palette(&ctx);
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            theme::h1(ui, "Settings");
+            ui.add_space(8.0);
+            theme::card(ui, |ui| {
+                theme::h2(ui, "Appearance");
+                if theme::segmented(
+                    ui,
+                    &mut self.cfg.theme,
+                    &[(ThemeChoice::System, "System"), (ThemeChoice::Light, "Light"), (ThemeChoice::Dark, "Dark")],
+                ) {
+                    apply_theme(&ctx, self.cfg.theme);
+                    self.cfg.save();
+                }
+            });
+            theme::card(ui, |ui| {
+                theme::h2(ui, "Defaults for new archives");
+                theme::muted(ui, "Used by the right-click menu and as the starting point on the Create page.");
+                ui.add_space(4.0);
+                if theme::segmented(
+                    ui,
+                    &mut self.cfg.mode,
+                    &[
+                        (ModeChoice::Fast, "Fast"),
+                        (ModeChoice::Balanced, "Balanced"),
+                        (ModeChoice::Smallest, "Smallest"),
+                    ],
+                ) {
+                    self.mode = self.cfg.mode;
+                    self.cfg.save();
+                }
+                theme::muted(ui, self.cfg.mode.describe());
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("Recovery data");
+                    if ui
+                        .add(egui::Slider::new(&mut self.cfg.recovery_percent, 0.0..=20.0).step_by(0.5).suffix(" %"))
+                        .changed()
+                    {
+                        self.recovery = self.cfg.recovery_percent;
+                        self.cfg.save();
+                    }
+                });
+            });
+            theme::card(ui, |ui| {
+                theme::h2(ui, "Desktop integration");
+                let exe = integrate::current_exe();
+                let mut desktop = integrate::desktop_enabled();
+                if theme::switch_row(
+                    ui,
+                    &mut desktop,
+                    "Show Lode in the application menu",
+                    "Adds the Lode launcher and icon, and opens .lode files with Lode.",
+                ) {
+                    let r = if desktop { integrate::enable_desktop(&exe) } else { integrate::disable_desktop() };
+                    self.integration_error = r.err().map(|e| e.to_string());
+                }
+                ui.add_space(6.0);
+                let mut menu = integrate::context_menu_enabled();
+                if theme::switch_row(
+                    ui,
+                    &mut menu,
+                    "Add Lode to the right-click menu",
+                    "Dolphin gets a “Lode” submenu: compress here, compress with password, extract here, verify.",
+                ) {
+                    self.integration_error = integrate::set_context_menu(menu, &exe).err().map(|e| e.to_string());
+                }
+                if let Some(e) = &self.integration_error {
+                    ui.label(RichText::new(format!("Could not update integration: {e}")).color(p.danger));
+                }
+            });
+            theme::card(ui, |ui| {
+                theme::h2(ui, "Help");
+                ui.horizontal(|ui| {
+                    if theme::secondary(ui, "Run the setup wizard again").clicked() {
+                        self.wizard = Some(Wizard::new(&self.cfg));
+                    }
+                    ui.hyperlink_to("Documentation and source code", "https://github.com/narl3yyy-svg/lode");
+                });
+                theme::muted(ui, format!("Lode {} · Archive format v1 · GPL-3.0-or-later", env!("CARGO_PKG_VERSION")));
+            });
+        });
+    }
+
+    fn compact_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let p = palette(&ctx);
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::Image::new(egui::include_image!("../../../assets/lode.svg")).fit_to_exact_size(Vec2::splat(40.0)),
+            );
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let title = match (&self.job, &self.result) {
+                    (Some(j), _) => j.title.clone(),
+                    (None, Some(r)) => r.title.clone(),
+                    _ => "Lode".into(),
+                };
+                ui.add(egui::Label::new(RichText::new(title).size(17.0).strong()).truncate());
+                if !self.queue.is_empty() {
+                    theme::muted(ui, format!("{} more waiting", self.queue.len()));
+                }
+            });
+        });
+        ui.add_space(10.0);
+        if let Some(job) = &self.job {
+            Self::progress_body(ui, job, &p);
+            ui.add_space(8.0);
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                if theme::danger(ui, "Cancel").clicked() {
+                    job.cancel();
+                    self.queue.clear();
+                }
+            });
+            return;
+        }
+        if let Some(r) = &self.result {
+            Self::result_body(ui, r, &p);
+            ui.add_space(8.0);
+            let (show, open) = (r.show.clone(), r.open.clone());
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                if theme::primary(ui, "Close", true).clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                if let Some(s) = show {
+                    if theme::secondary(ui, "Show in folder").clicked() {
+                        show_in_folder(&s);
+                    }
+                }
+                if let Some(o) = open {
+                    if theme::secondary(ui, "Open in Lode").clicked() {
+                        let _ = std::process::Command::new(integrate::current_exe()).arg("open").arg(o).spawn();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+            });
+            return;
+        }
+        if self.prompt.is_none() && self.picker.is_none() && self.queue.is_empty() {
+            // Nothing left to do (e.g. the folder picker was cancelled).
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                theme::muted(ui, "Waiting…");
+            });
+        }
+    }
+
+    fn progress_body(ui: &mut egui::Ui, job: &Job, p: &theme::Palette) {
+        let (done, total) = job.counts();
+        let elapsed = job.started.elapsed().as_secs_f64().max(0.001);
+        match job.fraction() {
+            Some(f) => {
+                ui.add(
+                    egui::ProgressBar::new(f).fill(p.accent).desired_height(10.0).corner_radius(CornerRadius::same(5)),
+                );
+                let rate = done as f64 / elapsed;
+                let eta = if rate > 0.0 && total > done {
+                    format!(" · about {}s left", ((total - done) as f64 / rate).ceil())
+                } else {
+                    String::new()
+                };
+                theme::muted(ui, format!("{} of {} · {}/s{eta}", human(done), human(total), human(rate as u64)));
+            }
+            None => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    theme::muted(ui, "Working… (deriving keys and reading the index)");
+                });
+            }
+        }
+    }
+
+    fn result_body(ui: &mut egui::Ui, r: &ResultView, p: &theme::Palette) {
+        let (icon, color) = if r.ok { ("✔", p.success) } else { ("⚠", p.danger) };
+        ui.horizontal_top(|ui| {
+            ui.label(RichText::new(icon).size(22.0).color(color));
+            ui.vertical(|ui| {
+                for l in &r.lines {
+                    ui.add(egui::Label::new(l.as_str()).wrap());
+                }
+            });
+        });
+    }
+
+    fn job_modal(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.job else { return };
+        if self.prompt.is_some() {
+            return; // the password dialog shows its own progress
+        }
+        let p = palette(ctx);
+        let mut cancel = false;
+        egui::Modal::new(egui::Id::unique("job")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            theme::h2(ui, &job.title);
+            ui.add_space(6.0);
+            Self::progress_body(ui, job, &p);
+            ui.add_space(8.0);
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                if theme::danger(ui, "Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if cancel {
+            job.cancel();
+        }
+    }
+
+    fn result_modal(&mut self, ctx: &egui::Context) {
+        let Some(r) = &self.result else { return };
+        if self.job.is_some() {
+            return;
+        }
+        let p = palette(ctx);
+        let mut close = false;
+        let mut open: Option<PathBuf> = None;
+        egui::Modal::new(egui::Id::unique("result")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            theme::h2(ui, &r.title);
+            ui.add_space(6.0);
+            Self::result_body(ui, r, &p);
+            ui.add_space(10.0);
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                if theme::primary(ui, "Done", true).clicked() {
+                    close = true;
+                }
+                if let Some(s) = &r.show {
+                    if theme::secondary(ui, "Show in folder").clicked() {
+                        show_in_folder(s);
+                    }
+                }
+                if let Some(o) = &r.open {
+                    if theme::secondary(ui, "Open archive").clicked() {
+                        open = Some(o.clone());
+                        close = true;
+                    }
+                }
+            });
+        });
+        if close {
+            self.result = None;
+        }
+        if let Some(o) = open {
+            self.begin_open(ctx, o, Purpose::Browse);
+        }
+    }
+
+    fn prompt_modal(&mut self, ctx: &egui::Context) {
+        let p = palette(ctx);
+        let mut action: Option<Action> = None;
+        let busy = self.job.is_some();
+        match &mut self.prompt {
+            None => {}
+            Some(Prompt::Password { path, purpose, input, error, pubkey_only }) => {
+                let key_file = self.key_file.clone();
+                egui::Modal::new(egui::Id::unique("pw")).show(ctx, |ui| {
+                    ui.set_width(420.0);
+                    theme::h2(ui, "🔒 Encrypted archive");
+                    theme::muted(ui, jobs::file_name(path));
+                    ui.add_space(6.0);
+                    let mut submit = false;
+                    #[cfg(feature = "screenshot")]
+                    if let Ok(pw) = std::env::var("LODE_TEST_PASSWORD") {
+                        if input.is_empty() && error.is_none() && !busy {
+                            input.push_str(&pw);
+                            submit = true;
+                        }
+                    }
+                    if !*pubkey_only {
+                        let r = ui.add(
+                            egui::TextEdit::singleline(&mut **input)
+                                .password(true)
+                                .hint_text("Password")
+                                .desired_width(f32::INFINITY),
+                        );
+                        if !busy {
+                            r.request_focus();
+                        }
+                        submit |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    }
+                    ui.horizontal(|ui| {
+                        if theme::secondary(ui, "Use a key file…").clicked() {
+                            action = Some(Box::new(|app, ctx| {
+                                app.picker = Some(pick(
+                                    || {
+                                        rfd::FileDialog::new()
+                                            .set_title("Secret key file")
+                                            .pick_file()
+                                            .map(Picked::KeyFile)
+                                    },
+                                    ctx,
+                                ));
+                            }));
+                        }
+                        if let Some(k) = &key_file {
+                            theme::muted(ui, jobs::file_name(k));
+                        }
+                    });
+                    if let Some(e) = error {
+                        ui.label(RichText::new(e.as_str()).color(p.danger));
+                    }
+                    if busy {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            theme::muted(ui, "Unlocking…");
+                        });
+                    }
+                    ui.add_space(6.0);
+                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                        submit |= theme::primary(ui, "Unlock", !busy).clicked();
+                        if theme::secondary(ui, "Cancel").clicked() {
+                            action = Some(Box::new(|app, ctx| {
+                                app.prompt = None;
+                                app.queue.clear();
+                                if app.compact {
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
+                            }));
+                        }
+                    });
+                    if submit && !busy {
+                        let pw = Zeroizing::new(input.as_bytes().to_vec());
+                        let (path, purpose) = (path.clone(), purpose.clone());
+                        *error = None;
+                        action = Some(Box::new(move |app, ctx| {
+                            let mut creds = Vec::new();
+                            if !pw.is_empty() {
+                                creds.push(Credential::Password(pw));
+                            }
+                            if let Some(k) = &app.key_file {
+                                match std::fs::read_to_string(k)
+                                    .map_err(|e| e.to_string())
+                                    .and_then(|t| SecretKey::parse_file(&t).map_err(|e| e.to_string()))
+                                {
+                                    Ok(sk) => creds.push(Credential::Secret(sk)),
+                                    Err(e) => {
+                                        if let Some(Prompt::Password { error, .. }) = &mut app.prompt {
+                                            *error = Some(format!("Key file: {e}"));
+                                        }
+                                        return;
+                                    }
+                                }
+                            }
+                            if creds.is_empty() {
+                                return;
+                            }
+                            app.pending = Some(purpose);
+                            app.job = Some(jobs::open(ctx, path, creds));
+                        }));
+                    }
+                });
+            }
+            Some(Prompt::Exists { message, .. }) => {
+                let msg = message.clone();
+                egui::Modal::new(egui::Id::unique("exists")).show(ctx, |ui| {
+                    ui.set_width(440.0);
+                    theme::h2(ui, "Files already exist");
+                    ui.add(egui::Label::new(msg).wrap());
+                    theme::muted(ui, "Choose what to do with files that already exist in the destination.");
+                    ui.add_space(8.0);
+                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                        if theme::primary(ui, "Overwrite", true).clicked() {
+                            action = Some(Box::new(|app, ctx| app.retry_exists(ctx, Overwrite::Replace)));
+                        }
+                        if theme::secondary(ui, "Skip existing").clicked() {
+                            action = Some(Box::new(|app, ctx| app.retry_exists(ctx, Overwrite::Skip)));
+                        }
+                        if theme::secondary(ui, "Cancel").clicked() {
+                            action = Some(Box::new(|app, ctx| {
+                                app.prompt = None;
+                                if app.compact {
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
+                            }));
+                        }
+                    });
+                });
+            }
+        }
+        if let Some(a) = action {
+            a(self, ctx);
+        }
+    }
+
+    fn retry_exists(&mut self, ctx: &egui::Context, ow: Overwrite) {
+        if let Some(Prompt::Exists { retry, .. }) = self.prompt.take() {
+            retry(self, ctx, ow);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tilde_roundtrip() {
+        let home = crate::config::home();
+        let p = home.join("Documents/a b.lode");
+        assert_eq!(tilde(&p), "~/Documents/a b.lode");
+        assert_eq!(expand_tilde(&tilde(&p)), p);
+        assert_eq!(expand_tilde("/abs/x.lode"), PathBuf::from("/abs/x.lode"));
+        assert_eq!(expand_tilde("~"), home);
+        assert!(file_uri(Path::new("/a b/ü")).starts_with("file:///a%20b/%C3%BC"));
+    }
+}

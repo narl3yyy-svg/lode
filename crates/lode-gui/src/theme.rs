@@ -1,0 +1,463 @@
+//! Visual style and small custom widgets.
+//!
+//! The palette follows the Lode icon: deep navy, teal layers and a gold vein.
+
+use eframe::egui::{
+    self, Color32, CornerRadius, FontId, Margin, Rect, Response, RichText, Sense, Stroke, TextStyle, Theme, Ui, Vec2,
+};
+
+#[derive(Clone, Copy)]
+pub struct Palette {
+    pub bg: Color32,
+    pub sidebar: Color32,
+    pub card: Color32,
+    pub card_hover: Color32,
+    pub border: Color32,
+    pub text: Color32,
+    pub muted: Color32,
+    pub accent: Color32,
+    pub accent_text: Color32,
+    pub gold: Color32,
+    pub danger: Color32,
+    pub success: Color32,
+    pub input: Color32,
+}
+
+pub const DARK: Palette = Palette {
+    bg: Color32::from_rgb(0x10, 0x15, 0x22),
+    sidebar: Color32::from_rgb(0x0b, 0x10, 0x1c),
+    card: Color32::from_rgb(0x18, 0x1f, 0x2e),
+    card_hover: Color32::from_rgb(0x1e, 0x27, 0x3a),
+    border: Color32::from_rgb(0x26, 0x30, 0x45),
+    text: Color32::from_rgb(0xe8, 0xec, 0xf4),
+    muted: Color32::from_rgb(0x8f, 0x9b, 0xb3),
+    accent: Color32::from_rgb(0x2f, 0xc4, 0xb2),
+    accent_text: Color32::from_rgb(0x06, 0x22, 0x22),
+    gold: Color32::from_rgb(0xf6, 0xb9, 0x3b),
+    danger: Color32::from_rgb(0xef, 0x5b, 0x5b),
+    success: Color32::from_rgb(0x3d, 0xd6, 0x8c),
+    input: Color32::from_rgb(0x0d, 0x12, 0x1d),
+};
+
+pub const LIGHT: Palette = Palette {
+    bg: Color32::from_rgb(0xf4, 0xf6, 0xfb),
+    sidebar: Color32::from_rgb(0xea, 0xee, 0xf6),
+    card: Color32::from_rgb(0xff, 0xff, 0xff),
+    card_hover: Color32::from_rgb(0xf6, 0xf8, 0xfc),
+    border: Color32::from_rgb(0xdd, 0xe3, 0xee),
+    text: Color32::from_rgb(0x17, 0x20, 0x33),
+    muted: Color32::from_rgb(0x5b, 0x67, 0x80),
+    accent: Color32::from_rgb(0x12, 0x99, 0x8b),
+    accent_text: Color32::WHITE,
+    gold: Color32::from_rgb(0xc9, 0x7f, 0x0c),
+    danger: Color32::from_rgb(0xd4, 0x3c, 0x3c),
+    success: Color32::from_rgb(0x1f, 0xa8, 0x63),
+    input: Color32::from_rgb(0xf7, 0xf9, 0xfc),
+};
+
+pub fn palette(ctx: &egui::Context) -> Palette {
+    match ctx.theme() {
+        Theme::Dark => DARK,
+        Theme::Light => LIGHT,
+    }
+}
+
+fn style_for(style: &mut egui::Style, p: &Palette, dark: bool) {
+    let v = &mut style.visuals;
+    v.dark_mode = dark;
+    v.panel_fill = p.bg;
+    v.window_fill = p.card;
+    v.window_stroke = Stroke::new(1.0, p.border);
+    v.window_corner_radius = CornerRadius::same(14);
+    v.menu_corner_radius = CornerRadius::same(10);
+    v.extreme_bg_color = p.input;
+    v.text_edit_bg_color = Some(p.input);
+    v.faint_bg_color = p.card_hover;
+    v.override_text_color = Some(p.text);
+    v.hyperlink_color = p.accent;
+    v.selection.bg_fill = p.accent.linear_multiply(0.35);
+    v.selection.stroke = Stroke::new(1.0, p.accent);
+    v.error_fg_color = p.danger;
+    v.warn_fg_color = p.gold;
+    let r = CornerRadius::same(8);
+    for w in [
+        &mut v.widgets.noninteractive,
+        &mut v.widgets.inactive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.active,
+        &mut v.widgets.open,
+    ] {
+        w.corner_radius = r;
+        w.expansion = 0.0;
+    }
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
+    v.widgets.inactive.weak_bg_fill = p.card_hover;
+    v.widgets.inactive.bg_fill = p.card_hover;
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0, p.text);
+    v.widgets.hovered.weak_bg_fill = p.border;
+    v.widgets.hovered.bg_fill = p.border;
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, p.accent.linear_multiply(0.6));
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0, p.text);
+    v.widgets.active.weak_bg_fill = p.accent.linear_multiply(0.5);
+    v.widgets.active.bg_fill = p.accent;
+    v.widgets.active.bg_stroke = Stroke::new(1.0, p.accent);
+    v.widgets.active.fg_stroke = Stroke::new(1.5, p.text);
+
+    style.spacing.item_spacing = Vec2::new(10.0, 10.0);
+    style.spacing.button_padding = Vec2::new(14.0, 7.0);
+    style.spacing.interact_size.y = 32.0;
+    style.spacing.slider_width = 260.0;
+    style.spacing.window_margin = Margin::same(20);
+    style.text_styles = [
+        (TextStyle::Heading, FontId::proportional(24.0)),
+        (TextStyle::Body, FontId::proportional(14.5)),
+        (TextStyle::Button, FontId::proportional(14.5)),
+        (TextStyle::Small, FontId::proportional(12.0)),
+        (TextStyle::Monospace, FontId::monospace(13.5)),
+    ]
+    .into();
+}
+
+pub fn install(ctx: &egui::Context) {
+    ctx.style_mut_of(Theme::Dark, |s| style_for(s, &DARK, true));
+    ctx.style_mut_of(Theme::Light, |s| style_for(s, &LIGHT, false));
+    add_script_fallbacks(ctx);
+}
+
+/// The bundled fonts cover Latin text and Lode's monochrome icons. File names
+/// can be in any script, so the system's fonts for the major other scripts
+/// are added as lowest-priority fallbacks (found with fontconfig).
+/// eframe's automatic system-font fallback stays off because it can replace
+/// the monochrome icons with color emoji.
+fn add_script_fallbacks(ctx: &egui::Context) {
+    use egui::epaint::text::{FontData, FontInsert, FontPriority, InsertFontFamily};
+    let mut seen = std::collections::HashSet::new();
+    for pattern in [
+        "sans-serif",
+        "sans-serif:lang=ja",
+        "sans-serif:lang=ar",
+        "sans-serif:lang=he",
+        "sans-serif:lang=hi",
+        "sans-serif:lang=th",
+    ] {
+        let Ok(out) = std::process::Command::new("fc-match").args(["-f", "%{file}\n%{index}", pattern]).output() else {
+            return; // no fontconfig
+        };
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut lines = text.lines();
+        let (Some(file), Some(index)) = (lines.next(), lines.next()) else { continue };
+        let index: u32 = index.trim().parse().unwrap_or(0);
+        if !seen.insert((file.to_string(), index)) {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(file) else { continue };
+        let mut data = FontData::from_owned(bytes);
+        data.index = index;
+        let families = [egui::FontFamily::Proportional, egui::FontFamily::Monospace]
+            .into_iter()
+            .map(|family| InsertFontFamily { family, priority: FontPriority::Lowest })
+            .collect();
+        ctx.add_font(FontInsert::new(&format!("system:{file}:{index}"), data, families));
+    }
+}
+
+/// A rounded card.
+pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let p = palette(ui.ctx());
+    egui::Frame::NONE
+        .fill(p.card)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::same(18))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        })
+        .inner
+}
+
+pub fn h1(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text).size(26.0).strong());
+}
+
+pub fn h2(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text).size(17.0).strong());
+}
+
+pub fn muted(ui: &mut Ui, text: impl Into<String>) -> Response {
+    let p = palette(ui.ctx());
+    ui.label(RichText::new(text.into()).color(p.muted))
+}
+
+/// Filled accent button.
+pub fn primary(ui: &mut Ui, text: &str, enabled: bool) -> Response {
+    let p = palette(ui.ctx());
+    let fill = if enabled { p.accent } else { p.border };
+    let color = if enabled { p.accent_text } else { p.muted };
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(RichText::new(text).strong().color(color))
+            .fill(fill)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(10))
+            .min_size(Vec2::new(140.0, 36.0)),
+    )
+}
+
+/// Outlined secondary button.
+pub fn secondary(ui: &mut Ui, text: &str) -> Response {
+    let p = palette(ui.ctx());
+    ui.add(
+        egui::Button::new(RichText::new(text).color(p.text))
+            .fill(p.card)
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(CornerRadius::same(10))
+            .min_size(Vec2::new(0.0, 36.0)),
+    )
+}
+
+/// Red-tinted button for destructive or stopping actions.
+pub fn danger(ui: &mut Ui, text: &str) -> Response {
+    let p = palette(ui.ctx());
+    ui.add(
+        egui::Button::new(RichText::new(text).color(p.danger))
+            .fill(p.card)
+            .stroke(Stroke::new(1.0, p.danger.linear_multiply(0.6)))
+            .corner_radius(CornerRadius::same(10))
+            .min_size(Vec2::new(0.0, 34.0)),
+    )
+}
+
+/// Vector folder / document icon centred on `c` (crisp at any scale,
+/// unlike emoji glyphs).
+pub fn paint_file_icon(painter: &egui::Painter, c: egui::Pos2, is_dir: bool, color: Color32) {
+    if is_dir {
+        let body = Rect::from_center_size(c + Vec2::new(0.0, 1.5), Vec2::new(16.0, 11.0));
+        let tab = Rect::from_min_size(body.left_top() - Vec2::new(0.0, 2.5), Vec2::new(7.0, 4.0));
+        painter.rect_filled(tab, CornerRadius::same(1), color.linear_multiply(0.8));
+        painter.rect_filled(body, CornerRadius::same(2), color);
+    } else {
+        let r = Rect::from_center_size(c, Vec2::new(12.0, 15.0));
+        let fold = 4.0;
+        let pts = vec![
+            r.left_top(),
+            r.right_top() - Vec2::new(fold, 0.0),
+            r.right_top() + Vec2::new(0.0, fold),
+            r.right_bottom(),
+            r.left_bottom(),
+        ];
+        painter.add(egui::Shape::convex_polygon(pts, Color32::TRANSPARENT, Stroke::new(1.4, color)));
+        for i in 0..3 {
+            let y = r.top() + 7.0 + i as f32 * 2.8;
+            painter
+                .line_segment([egui::pos2(r.left() + 3.0, y), egui::pos2(r.right() - 3.0, y)], Stroke::new(1.0, color));
+        }
+    }
+}
+
+/// iOS/Plasma style switch.
+pub fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
+    let p = palette(ui.ctx());
+    let size = Vec2::new(44.0, 24.0);
+    let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let t = ui.ctx().animate_bool(resp.id, *on);
+    let bg = if *on { p.accent } else { p.border };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(12), bg);
+    let x = egui::lerp(rect.left() + 12.0..=rect.right() - 12.0, t);
+    painter.circle_filled(egui::pos2(x, rect.center().y), 9.0, Color32::WHITE);
+    resp
+}
+
+/// A labelled switch row with an explanation underneath.
+pub fn switch_row(ui: &mut Ui, on: &mut bool, title: &str, detail: &str) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        changed = toggle(ui, on).changed();
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(RichText::new(title).strong());
+            muted(ui, detail);
+        });
+    });
+    changed
+}
+
+/// Segmented control. Returns true if the selection changed.
+pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
+    let p = palette(ui.ctx());
+    let mut changed = false;
+    egui::Frame::NONE
+        .fill(p.input)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                for (v, label) in options {
+                    let sel = *value == *v;
+                    let b = egui::Button::new(RichText::new(*label).color(if sel { p.accent_text } else { p.text }))
+                        .fill(if sel { p.accent } else { Color32::TRANSPARENT })
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(Vec2::new(96.0, 30.0));
+                    if ui.add(b).clicked() && !sel {
+                        *value = *v;
+                        changed = true;
+                    }
+                }
+            });
+        });
+    changed
+}
+
+/// Small pill badge.
+pub fn badge(ui: &mut Ui, text: &str, color: Color32) {
+    egui::Frame::NONE
+        .fill(color.linear_multiply(0.15))
+        .stroke(Stroke::new(1.0, color.linear_multiply(0.5)))
+        .corner_radius(CornerRadius::same(255))
+        .inner_margin(Margin::symmetric(10, 3))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(12.5).color(color));
+        });
+}
+
+/// Sidebar navigation item.
+pub fn nav_item(ui: &mut Ui, icon: &str, text: &str, selected: bool) -> Response {
+    let p = palette(ui.ctx());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::click());
+    let fill = if selected {
+        p.accent.linear_multiply(0.18)
+    } else if resp.hovered() {
+        p.card_hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(10), fill);
+    if selected {
+        let bar = Rect::from_min_size(rect.left_top() + Vec2::new(0.0, 9.0), Vec2::new(3.0, 20.0));
+        painter.rect_filled(bar, CornerRadius::same(2), p.accent);
+    }
+    let color = if selected { p.accent } else { p.text };
+    painter.text(
+        rect.left_center() + Vec2::new(16.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        icon,
+        FontId::proportional(16.0),
+        color,
+    );
+    painter.text(
+        rect.left_center() + Vec2::new(44.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        text,
+        FontId::proportional(14.5),
+        color,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Dashed drop zone. Returns the response for click handling.
+pub fn drop_zone(ui: &mut Ui, height: f32, hovering: bool, add: impl FnOnce(&mut Ui)) -> Response {
+    let p = palette(ui.ctx());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
+    let painter = ui.painter();
+    let fill = if hovering { p.accent.linear_multiply(0.12) } else { p.input };
+    painter.rect_filled(rect, CornerRadius::same(12), fill);
+    let color = if hovering { p.accent } else { p.border };
+    // Dashed outline.
+    let pts = [rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom(), rect.left_top()];
+    for w in pts.windows(2) {
+        let shapes = egui::Shape::dashed_line(&[w[0], w[1]], Stroke::new(1.5, color), 7.0, 5.0);
+        painter.extend(shapes);
+    }
+    let mut child = ui.new_child(
+        egui::UiBuilder::new().max_rect(rect.shrink(12.0)).layout(egui::Layout::top_down(egui::Align::Center)),
+    );
+    add(&mut child);
+    resp
+}
+
+/// Password strength 0..=4 with a label.
+pub fn password_strength(pw: &str) -> (u8, &'static str) {
+    if pw.is_empty() {
+        return (0, "");
+    }
+    let mut classes = 0;
+    if pw.chars().any(|c| c.is_ascii_lowercase()) {
+        classes += 1;
+    }
+    if pw.chars().any(|c| c.is_ascii_uppercase()) {
+        classes += 1;
+    }
+    if pw.chars().any(|c| c.is_ascii_digit()) {
+        classes += 1;
+    }
+    if pw.chars().any(|c| !c.is_ascii_alphanumeric()) {
+        classes += 1;
+    }
+    let pool: f64 = [26.0, 26.0, 10.0, 33.0][..classes.max(1)].iter().sum();
+    let bits = pw.chars().count() as f64 * pool.log2();
+    match bits as u32 {
+        0..=35 => (1, "Weak"),
+        36..=59 => (2, "Fair"),
+        60..=79 => (3, "Good"),
+        _ => (4, "Strong"),
+    }
+}
+
+pub fn strength_bar(ui: &mut Ui, pw: &str) {
+    let p = palette(ui.ctx());
+    let (score, label) = password_strength(pw);
+    if score == 0 {
+        return;
+    }
+    let color = match score {
+        1 => p.danger,
+        2 => p.gold,
+        _ => p.success,
+    };
+    ui.horizontal(|ui| {
+        for i in 0..4 {
+            let (r, _) = ui.allocate_exact_size(Vec2::new(46.0, 5.0), Sense::hover());
+            ui.painter().rect_filled(r, CornerRadius::same(3), if i < score { color } else { p.border });
+        }
+        ui.label(RichText::new(label).size(12.5).color(color));
+    });
+}
+
+pub fn human(n: u64) -> String {
+    const U: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+    if n < 1024 {
+        return format!("{n} B");
+    }
+    let mut v = n as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < U.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    format!("{v:.1} {}", U[i])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strength() {
+        assert_eq!(password_strength("").0, 0);
+        assert_eq!(password_strength("abc").0, 1);
+        assert_eq!(password_strength("correct horse battery staple").0, 4);
+        assert!(password_strength("Tr0ub4dor&3").0 >= 3);
+        assert_eq!(human(1536), "1.5 KiB");
+    }
+}
