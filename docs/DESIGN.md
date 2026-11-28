@@ -1,0 +1,168 @@
+# Lode design notes
+
+This document explains *why* Lode works the way it does. The byte-level format is in
+[FORMAT.md](FORMAT.md).
+
+## Goals
+
+1. **Never lose data.** Assume disks rot, writes tear and transfers truncate. Detect all
+   damage, repair what can be repaired, and rescue the rest.
+2. **Never leak data.** Assume the archive will be seen by someone untrusted. Encrypt
+   contents *and* names, and authenticate everything.
+3. **Store as little as possible**, without making everyday use slow: fast by default,
+   maximum ratio on request.
+4. **Restore exactly what was there**, with all Linux metadata.
+5. **Be an open, documented format**, not a trap.
+
+## Architecture
+
+```
+crates/lode-core   library: format, chunker, classifier, codecs, crypto,
+                   writer, reader, extractor, recovery, verify/salvage
+crates/lode-cli    the `lode` binary and the FUSE filesystem
+fuzz/              cargo-fuzz targets for every parser and decoder
+```
+
+### A log of self-describing records
+
+An archive is a header, a sequence of **records** (data blocks, catalogs, indexes), and
+a trailer. Every record starts with a sync magic and carries a BLAKE3 hash of itself.
+This one decision makes several features fall out naturally:
+
+* **Salvage**: records can be found by scanning, even when the index is gone.
+* **Append**: a new generation is just more records plus a newer index; old trailers act
+  as checkpoints, so an interrupted append leaves the previous version readable.
+* **Keyless verification**: anyone can check record hashes and recovery data without the
+  password.
+* **A Merkle root**: the index lists every record hash, so the index's own hash commits
+  to the complete archive.
+
+Catalog records (file metadata) are flushed every time a data block is sealed. File names
+therefore sit next to the data they describe, and a truncated archive keeps the names of
+everything that survived.
+
+### Chunks, blocks and generations
+
+Files are split into content-defined **chunks** (gear hash; FastCDC-style normalisation
+narrows the size distribution). A chunk is stored once, however many files or generations
+contain it. Chunks are packed into **semi-solid blocks** of 8–32 MiB per data class, in
+extension-sorted order, which yields most of the ratio of fully solid archives (`tar.xz`)
+while keeping random access and damage local to one block.
+
+Why both chunks *and* blocks? Chunks are the right granularity for deduplication (small
+enough to find shared data), blocks are the right granularity for compression (large
+enough for context). Keeping them separate lets each be tuned independently.
+
+### Codec routing
+
+Most archivers apply one algorithm to everything. Lode decides per block:
+
+1. A cheap classifier (magic numbers, ELF/PE headers, text detection, entropy) assigns a
+   class and decides which block a file joins.
+2. A quick zstd-1 probe on samples detects incompressible data, which is stored as is.
+3. Filters are chosen by trial on samples, and must win by 2 % to be used.
+4. In `--smallest` mode, the entire block is compressed with both zstd-19 and LCM
+   (concurrently) and the smaller one is kept. Sampling misjudges context mixing, because
+   it needs real data to warm up, so this is an exact trial, not an estimate.
+
+### LCM, the context-mixing compressor
+
+LCM predicts one bit at a time from ten context models plus a long-range match model:
+
+| Model | Context |
+|---|---|
+| order 0–4, 6 | the previous 0, 1, 2, 3, 4, 6 bytes |
+| word / bigram | the current word (case-folded), and the previous word too |
+| column | the byte above in the previous line, plus the column (tables, code, logs) |
+| sparse | bytes 3–4 back, skipping the last two (binary structures, machine code) |
+| match | the byte that followed the last occurrence of the previous 6 bytes |
+
+Each context model slot packs **two estimators into 32 bits**: a fast one (rate 1/4,
+reacts to recent change) and a slow one (rate 1/(n+1.5) down to 1/32, precise on
+stationary data). The mixer receives both in the logistic ("stretch") domain and learns
+per context which to trust. That single change was worth about 6 % over single-rate
+counters.
+
+Two **gated linear mixers** (online gradient descent on coding cost) combine the 22
+inputs. One selects its weight set by match length and partial byte, the other by the
+previous byte and bit position. Their logits are averaged, then refined by two SSE stages
+(order-0 and order-1), and coded by a 32-bit carry-less binary arithmetic coder.
+
+The mixer learning rate was the most sensitive parameter: an initial version that was
+about 10× too aggressive only matched zstd-19. Tuned, LCM is 15 % smaller than `xz -9` on
+source code. On an x86-64 executable, even before its own x86 filter is applied, it is 11 %
+smaller than `xz -9` and 3 % smaller than `xz --x86`.
+
+All arithmetic is integer, so output is bit-identical everywhere. Decoding a hostile
+stream cannot read out of bounds: all table indexes are masked, sizes are bounded by the
+block header, and chunk hashes verify the result.
+
+### Filters
+
+* **x86**: `E8`/`E9` operands with a top byte of `00`/`FF` (25-bit displacements) are
+  made absolute modulo 2²⁵. Mapping into the same 25-bit window keeps the "is this
+  transformed?" test identical on decode, and *always* skipping the 4 operand bytes means
+  encoder and decoder visit exactly the same opcode positions. A property test found a
+  subtle reversibility bug in an earlier version that skipped operands only when it
+  transformed them.
+* **ARM64**: `BL` immediates at 4-aligned positions, modulo 2²⁶; trivially bijective. The
+  chunker keeps ARM64 chunk boundaries 4-aligned so instructions stay aligned within
+  chunks.
+* **delta**: stride 1, 2 or 4, chosen by trial.
+
+Filters run per chunk with chunk-local positions, so a deduplicated chunk filters
+identically wherever it appears.
+
+### Recovery data
+
+The protected region is cut into shards (4 KiB–1 MiB, scaled with archive size) and
+**interleaved** into stripes: stripe *s* holds shards *s, s+S, s+2S…*. Each stripe gets
+Reed–Solomon parity over GF(2¹⁶) via `reed-solomon-simd` (O(n log n), SIMD).
+
+* Interleaving spreads a contiguous burst of damage over all stripes, so bursts up to
+  about the parity percentage *of the whole archive* are repairable. Bursts are what real
+  storage failures look like.
+* Per-shard BLAKE3 hashes turn damage into *erasures*, which Reed–Solomon repairs at full
+  efficiency (one parity shard per bad shard; error *correction* without locations would
+  need two).
+* Parity shards are interleaved too, and the shard hash table is stored twice in
+  checksummed groups, so the recovery data protects its own metadata.
+* Generation and repair work in memory-bounded batches (≤ 256 MiB) with contiguous reads.
+
+### Encryption
+
+* Per-archive random data key, wrapped in password (Argon2id, default 256 MiB, t=3, p=4)
+  and/or X25519 slots, like LUKS key slots. Adding recipients never weakens other slots.
+* Sub-keys via BLAKE3 `derive_key` with distinct contexts: record encryption, chunk ids,
+  chunker gear table.
+* XChaCha20-Poly1305 with random 192-bit nonces (no nonce-reuse risk across appends or
+  machines). Associated data binds each record to the archive id, type, sequence number and
+  length.
+* **Keyed chunk ids and a keyed chunker**: without this, chunk boundaries and identical-chunk
+  patterns would let an observer confirm whether a known file is in an encrypted archive.
+
+**What an observer without the key can see**: that it is a Lode archive, the archive id,
+the number of key slots and their types, the number, types and sizes of records, and the
+recovery layout. Everything else (names, sizes, metadata, contents, codec choices) is
+encrypted.
+
+### Extraction safety
+
+Paths are untrusted. Each component is opened with `openat(O_NOFOLLOW | O_DIRECTORY)`
+from a directory descriptor of the destination, and absolute paths, `.`/`..` and NUL bytes
+are rejected outright. A symlink in the destination, pre-existing or extracted, can
+therefore never redirect a write. Files are created with `O_EXCL` unless overwriting is
+requested. Metadata is applied in the order that preserves it: owner (which clears
+capabilities), permissions, extended attributes, then times. Directory metadata is applied
+last, deepest first, so read-only directories can still be filled.
+
+### Trade-offs
+
+* The format is more complex than tar's, which is why it has a specification and an
+  extensive test suite.
+* `--smallest` is slow in both directions because context mixing is symmetric. The default
+  mode is designed to be the right choice almost always.
+* Recovery data protects against media damage, not deletion: keep backups in more than
+  one place.
+* Incremental snapshots skip files whose size, mtime, ctime, inode and device are unchanged
+  (as borg does); `--rehash` disables this.

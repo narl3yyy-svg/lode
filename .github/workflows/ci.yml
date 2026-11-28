@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test (${{ matrix.toolchain }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: [stable, "1.85"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        if: matrix.toolchain == 'stable'
+        run: cargo fmt --all --check
+      - name: Clippy
+        if: matrix.toolchain == 'stable'
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test
+        if: matrix.toolchain == 'stable'
+        run: cargo test --workspace
+      - name: Build (minimum supported Rust)
+        if: matrix.toolchain != 'stable'
+        run: cargo build --workspace --locked
+      - name: Build without FUSE
+        run: cargo build -p lode-cli --no-default-features
+
+  release:
+    name: Release binary
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo build --release --locked -p lode-cli --target x86_64-unknown-linux-musl
+      - run: |
+          cd target/x86_64-unknown-linux-musl/release
+          tar czf lode-${GITHUB_REF_NAME}-x86_64-linux.tar.gz lode
+          sha256sum lode-${GITHUB_REF_NAME}-x86_64-linux.tar.gz > lode-${GITHUB_REF_NAME}-x86_64-linux.tar.gz.sha256
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            target/x86_64-unknown-linux-musl/release/lode-*.tar.gz
+            target/x86_64-unknown-linux-musl/release/lode-*.sha256
