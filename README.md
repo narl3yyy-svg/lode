@@ -10,10 +10,10 @@ One file. Every byte of metadata. Smaller than 7-Zip. Repairs itself.
 
 [![CI](https://github.com/narl3yyy-svg/lode/actions/workflows/ci.yml/badge.svg)](https://github.com/narl3yyy-svg/lode/actions/workflows/ci.yml)
 [![License: GPL v3](https://img.shields.io/badge/license-GPLv3-blue.svg)](LICENSE)
-[![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org)
+[![Rust 1.95+](https://img.shields.io/badge/rust-1.95%2B-orange.svg)](https://www.rust-lang.org)
 [![Format: v1](https://img.shields.io/badge/format-v1%20%C2%B7%20documented-brightgreen.svg)](docs/FORMAT.md)
 
-[Install](#install) · [Quick start](#quick-start) · [Benchmarks](#benchmarks) · [How it works](#how-it-works) · [Format spec](docs/FORMAT.md)
+[Install](#install) · [Desktop app](#desktop-app) · [Quick start](#quick-start) · [Benchmarks](#benchmarks) · [How it works](#how-it-works) · [Format spec](docs/FORMAT.md)
 
 </div>
 
@@ -90,18 +90,88 @@ data unless noted. Every result was extracted and verified byte-identical.
 
 Reproduce with [`scripts/bench.sh`](scripts/bench.sh) on your own data.
 
+## Desktop app
+
+<div align="center">
+<img src="docs/screenshots/create.png" alt="Lode: Create archive page" width="49%">
+<img src="docs/screenshots/browse.png" alt="Lode: browsing an archive" width="49%">
+</div>
+
+A clean, modern desktop application for KDE Plasma (and other Linux desktops) with a dark and
+light theme that follows your system:
+
+* **Create archives** by dropping files on the window: choose the compression mode, recovery
+  data and an optional password, with a password-strength meter.
+* **Browse archives** like folders, search them, open a file with a double-click, extract
+  everything or just a selection, switch between saved versions, and **Verify** or **Repair**
+  with one click.
+* **Right-click menu in Dolphin**, like WinRAR on Windows. A **Lode** submenu offers
+  *Compress here (.lode)*, *Compress with password…* and *Compress to…* on any files, and
+  *Extract here*, *Extract to…*, *Open with Lode* and *Verify archive* on `.lode` files.
+  These quick actions run in a small progress window. *Extract here* is smart: an archive with a single
+  folder is extracted as that folder, anything else goes into a new folder named after the archive.
+* **First-run setup wizard** that explains what Lode does and lets you choose your default
+  compression, recovery data and whether Lode is added to the app menu and the right-click menu.
+  Everything can be changed later in **Settings**.
+
+<div align="center">
+<img src="docs/screenshots/wizard.png" alt="Setup wizard: welcome" width="49%">
+<img src="docs/screenshots/wizard-integration.png" alt="Setup wizard: right-click menu option" width="49%">
+</div>
+
 ## Install
 
-Lode needs Linux and a Rust toolchain (1.85 or newer).
+### Kubuntu and other KDE Plasma systems (desktop app + command line)
 
 ```bash
 git clone https://github.com/narl3yyy-svg/lode.git
 cd lode
-cargo install --path crates/lode-cli
+./install.sh
 ```
 
-`lode mount` needs FUSE 3 (`fusermount3`, package `fuse3` on most distributions). To build
-without it: `cargo install --path crates/lode-cli --no-default-features`.
+The installer checks for what Lode needs and offers to install anything that is missing: a C
+compiler (`build-essential`), Rust 1.95 or newer (for your user only, via the official
+[rustup](https://rustup.rs) installer), and FUSE 3 for `lode mount`. It then builds Lode and
+installs it **for your user only, no root needed**:
+
+| What | Where |
+|---|---|
+| `lode` (command line) and `lode-gui` (desktop app) | `~/.local/bin` |
+| App menu entry, icon, `.lode` file type | `~/.local/share` |
+| Right-click menu (only if you turn it on) | `~/.local/share/kio/servicemenus` |
+| Settings | `~/.config/lode` |
+
+Start **Lode** from the application menu. The setup wizard opens the first time.
+Options: `./install.sh --yes` (no questions), `--context-menu` (enable the right-click menu
+right away), `--no-launch`.
+
+**Try it without installing:** `./run.sh` builds Lode in this folder and starts it (with the
+setup wizard on first start). `./run.sh archive.lode` opens an archive directly.
+
+**Uninstall:** `./uninstall.sh` removes the programs, the app menu entry, icons, file type,
+right-click menu, settings, caches and the build output, plus the dependencies that the
+installer installed for Lode. It records them in `~/.local/share/lode/install.manifest`, so
+software you already had is never removed. Your `.lode` archives are never touched. Use
+`--keep-deps` to keep Rust and the system packages.
+
+### Command line only (any Linux)
+
+```bash
+cargo install --path crates/lode-cli          # Rust 1.85 or newer
+```
+
+`lode mount` needs FUSE 3 (`fusermount3`, package `fuse3`). To build without it:
+`cargo install --path crates/lode-cli --no-default-features`.
+
+### Troubleshooting
+
+* **The window does not open.** Lode draws with the GPU (Vulkan) and falls back to OpenGL, then
+  to software rendering automatically, for example when another program uses all GPU memory.
+  To force software rendering: `LODE_RENDERER=software lode-gui`.
+* **The right-click menu does not show up.** Make sure it is on in Lode › Settings, then restart
+  Dolphin. The files are `~/.local/share/kio/servicemenus/lode-*.desktop`.
+* **`lode` is not found in a terminal.** Log out and back in once after installing, so that
+  `~/.local/bin` is added to your `PATH`.
 
 ## Quick start
 
@@ -237,7 +307,7 @@ Found a security issue? Please see [SECURITY.md](SECURITY.md).
 
 ## Status and versioning
 
-Lode is at **0.1.0**, the first public release. The on-disk format is **version 1** and
+Lode is at **0.2.0**, which adds the desktop app. The on-disk format is **version 1** and
 fully documented. Format changes before 1.0 will remain readable by newer releases or come
 with a migration path. See [CHANGELOG.md](CHANGELOG.md).
 
@@ -246,7 +316,8 @@ with a migration path. See [CHANGELOG.md](CHANGELOG.md).
 * **Lossless JPEG recompression** (DCT-domain re-encoding, ~20 % smaller, bit-exact)
 * **Deflate recompression** for PNG/zip/gzip/PDF streams (*precomp*-style)
 * Import/export of tar, zip and 7z; read-only RAR via `unrar`
-* Desktop integration (Ark, Nautilus/GNOME file-roller)
+* Nautilus (GNOME Files) right-click integration
+* Desktop app: create encrypted archives for public-key recipients, mount from the browser
 * Prune old generations and compact archives
 * Parallel chunk hashing and reading for NVMe-speed `--fast`
 

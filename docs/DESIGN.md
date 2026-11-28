@@ -20,6 +20,7 @@ This document explains *why* Lode works the way it does. The byte-level format i
 crates/lode-core   library: format, chunker, classifier, codecs, crypto,
                    writer, reader, extractor, recovery, verify/salvage
 crates/lode-cli    the `lode` binary and the FUSE filesystem
+crates/lode-gui    the desktop app (egui): wizard, browser, Dolphin integration
 fuzz/              cargo-fuzz targets for every parser and decoder
 ```
 
@@ -155,6 +156,22 @@ therefore never redirect a write. Files are created with `O_EXCL` unless overwri
 requested. Metadata is applied in the order that preserves it: owner (which clears
 capabilities), permissions, extended attributes, then times. Directory metadata is applied
 last, deepest first, so read-only directories can still be filled.
+
+### Desktop app and integration
+
+The desktop app links the library directly; it never shells out to the CLI. Long operations run
+on background threads that report through the same atomic progress counters the CLI uses, so
+the window stays responsive and Cancel works everywhere.
+
+Desktop integration is plain freedesktop files written per user (launcher, icon, a MIME type
+with magic-number detection, and two KDE service menus that share one *Lode* submenu). The app
+writes and removes them itself, so the wizard, Settings, `install.sh` and `uninstall.sh` all use
+one implementation (`lode-gui integrate …`). Service menus point at the absolute path of the
+running binary, and `install.sh` re-points them after installing.
+
+The installer records every package it adds (including automatic dependencies, by diffing the
+package list before and after) and whether it installed Rust. `uninstall.sh` removes exactly
+that, so it can never remove software the user already had.
 
 ### Trade-offs
 
