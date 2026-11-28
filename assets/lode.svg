@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="t d">
+  <title id="t">Lode</title>
+  <desc id="d">An archive block of stacked layers with a gold ore vein running through it, and a gold shard snapping back into its corner: layered storage, the data inside, and self-healing.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1c3566"/>
+      <stop offset="1" stop-color="#0a1530"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.42" r="0.55">
+      <stop offset="0" stop-color="#3d6bd1" stop-opacity="0.45"/>
+      <stop offset="1" stop-color="#3d6bd1" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="top" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#eef4ff"/>
+      <stop offset="1" stop-color="#c3d3f2"/>
+    </linearGradient>
+    <linearGradient id="left" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3fd0bd"/>
+      <stop offset="1" stop-color="#20a596"/>
+    </linearGradient>
+    <linearGradient id="right" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1b8f93"/>
+      <stop offset="1" stop-color="#11666f"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffe08a"/>
+      <stop offset="0.55" stop-color="#f6b93b"/>
+      <stop offset="1" stop-color="#d98a12"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Tile -->
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <rect width="512" height="512" rx="112" fill="url(#glow)"/>
+
+  <!-- Left face: three stacked layers (solid blocks) -->
+  <g fill="url(#left)">
+    <polygon points="126,185 256,260 256,314 126,239"/>
+    <polygon points="126,243 256,318 256,372 126,297"/>
+    <polygon points="126,301 256,376 256,430 126,355"/>
+  </g>
+  <!-- Right face -->
+  <g fill="url(#right)">
+    <polygon points="256,260 386,185 386,239 256,314"/>
+    <polygon points="256,318 386,243 386,297 256,372"/>
+    <polygon points="256,376 386,301 386,355 256,430"/>
+  </g>
+
+  <!-- Top face with an empty corner socket -->
+  <polygon points="349.6,164 386,185 349.6,206 313.2,185" fill="#0b1631"/>
+  <polygon points="256,110 349.6,164 313.2,185 349.6,206 256,260 126,185" fill="url(#top)"/>
+
+  <!-- The lode: a gold vein running unbroken through every layer -->
+  <polyline points="140,262 196,330 256,300 312,352 372,276"
+            fill="none" stroke="#7a4a05" stroke-opacity="0.35" stroke-width="20"
+            stroke-linecap="round" stroke-linejoin="round" transform="translate(0,4)"/>
+  <polyline points="140,262 196,330 256,300 312,352 372,276"
+            fill="none" stroke="url(#gold)" stroke-width="16"
+            stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Self-healing: the gold shard returning to its corner -->
+  <g transform="translate(26,-30)">
+    <polygon points="349.6,164 386,185 349.6,206 313.2,185" fill="url(#gold)"/>
+    <polygon points="349.6,164 386,185 349.6,185 313.2,185" fill="#fff3c4" opacity="0.55"/>
+  </g>
+  <g stroke="#ffe08a" stroke-width="7" stroke-linecap="round" opacity="0.9">
+    <line x1="318" y1="128" x2="330" y2="142"/>
+    <line x1="410" y1="196" x2="396" y2="186"/>
+  </g>
+</svg>

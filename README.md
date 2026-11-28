@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/lode.svg" alt="Lode icon: a layered archive block with a gold ore vein and a shard returning to its corner" width="128" height="128">
+
 # Lode
 
 **Deduplicating, self-healing, encrypted archives for Linux.**
