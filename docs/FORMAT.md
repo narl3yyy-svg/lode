@@ -1,8 +1,17 @@
 # The Lode archive format, version 1
 
-This document specifies the on-disk format written by Lode 0.1. It is
-normative: an independent implementation that follows it can read and write
-archives compatible with the reference implementation.
+This document specifies the on-disk format written by Lode 0.1 and every
+later release. It is normative and complete: an independent implementation
+that follows it can read, write and repair archives compatible with the
+reference implementation. Every algorithm is either a published standard
+(cited) or specified here in full, in appendices A to C. The reference
+implementation (`crates/lode-core`) needs nothing but the Rust standard
+library.
+
+Standards used: BLAKE3 (its specification, 2020), Zstandard (RFC 8878),
+XChaCha20-Poly1305 (RFC 8439 and draft-irtf-cfrg-xchacha), Argon2id
+(RFC 9106), X25519 (RFC 7748), and for SSH keys the OpenSSH private key
+format (PROTOCOL.key) with bcrypt_pbkdf.
 
 Conventions: all integers are **little-endian**. `varint` is unsigned LEB128
 (at most 10 bytes, value ≤ 2⁶⁴−1). `svarint` is a zig-zag encoded `varint`.
@@ -81,6 +90,10 @@ are the body itself. The *body* is the plaintext payload.
 | 4 | chunk count *n* |
 | 36·n | chunk table: `id[32] ‖ length u32` per chunk |
 | … | compressed data |
+
+Codec 1 data is one Zstandard frame (RFC 8878) with the content size in its
+header and no dictionary; any conforming decoder reads it. Codec 2 is LCM
+(appendix A). The filters are specified in appendix B.
 
 The sum of chunk lengths must equal the raw length. Decoding: decompress to
 exactly *raw length* bytes, then undo the filter **separately on each chunk**
@@ -258,8 +271,7 @@ The protected region of length *L* is divided into *N = ⌈L/Z⌉* data shards o
 `K = min(1024, 64 MiB / Z)` there are `S = ⌈N/K⌉` stripes; stripe *s* holds
 data shards `s, s+S, s+2S, …` (interleaving), i.e. `count(s) = ⌈(N−s)/S⌉`
 shards, and `parity(s) = max(1, ⌈count(s)·ppm/10⁶⌉)` parity shards computed
-with the Reed–Solomon code of `reed-solomon-simd` 3.x (GF(2¹⁶), Leopard
-construction) over the stripe's shards in order. Parity shard *j* of stripe *s*
+with the Reed–Solomon code of appendix C over the stripe's shards in order. Parity shard *j* of stripe *s*
 is stored at parity position `P_j + s`, where `P_j = Σ_{i<j} A_i` and `A_i` is
 the number of stripes with more than *i* parity shards.
 
@@ -287,3 +299,246 @@ writes new records after the old trailer, then a new index, header copy and
 trailer, and finally new recovery data over the whole new protected region.
 If interrupted, the previous trailer is found by the backward scan and the
 previous version remains readable.
+
+
+---
+
+## Appendix A. LCM, the context-mixing codec (codec 2)
+
+LCM codes a block bit by bit, most significant bit of each byte first, with
+a binary arithmetic coder driven by a model that predicts each bit. Encoder
+and decoder run the same model, so this appendix specifies the model, the
+coder and the order of every step. All arithmetic is on integers; `>>` on a
+signed value rounds toward minus infinity (arithmetic shift); `clamp(x, a, b)`
+limits x to [a, b]. The codec parameter `tb` (12 ≤ tb ≤ 22) sets table sizes;
+Lode's encoder uses `clamp(bitlen(len) − 3, 12, 22)` where `bitlen(n)` is the
+number of significant bits of max(n, 1).
+
+**A.1 Helpers.**
+
+```
+h32(a, b) = let x = (a·0x9E3779B1) ^ ((b + 0x7F4A7C15)·0x85EBCA77)   (mod 2³²)
+            let x = (x ^ (x >> 15))·0xC2B2AE3D
+            x ^ (x >> 13)
+SQ = [1,2,3,6,10,16,27,45,73,120,194,310,488,747,1101,1546,2047,
+      2549,2994,3348,3607,3785,3901,3975,4024,4050,4068,4079,4085,4089,4092,4093,4094]
+squash(d) = 4095 if d > 2047; 0 if d < −2047;
+            else with w = d & 127, i = (d >> 7) + 16:
+            (SQ[i]·(128 − w) + SQ[i+1]·w + 64) >> 7
+stretch[p], p = 0..4095: the smallest d in −2047..2047 with squash(d) ≥ p,
+            or 2047 if there is none.
+dt[n], n = 0..1023: ⌊131072 / (2n + 3)⌋
+```
+
+**A.2 Adaptive counters.** A *dual slot* (u32) holds a fast 12-bit
+probability `pf` (bits 31..20), a slow 15-bit probability `ps` (bits 19..5)
+and a count `n` (bits 4..0); initial value `(2048 << 20) | (16384 << 5)`.
+Update with bit y: `ps += ((y ? 32767 : 0) − ps)·dt[n] >> 16` (64-bit
+product), `pf += ((y ? 4095 : 0) − pf) >> 2`, `n = min(n + 1, 31)`.
+A *match counter* (u32) holds a 22-bit probability `p` (bits 31..10) and a
+count `n` (bits 9..0), initially `1 << 31`; update:
+`p += ((y ? 2²²−1 : 0) − p)·dt[n] >> 16`, `n = min(n + 1, 1023)`.
+
+**A.3 State.** `c0` = 1 followed by the bits of the current byte so far (1
+at a byte start); `bpos` = bits so far (0..7); `c4` = the last four bytes
+(newest in the low byte); `c8` = the four bytes before those; `hist` = all
+bytes so far; `word`, `word_prev` (u32, initially 0); `line_start`,
+`prev_line_start` (positions in `hist`, initially 0). Match model: table
+`mtab` of 2^tb u32 (zeros), `mlen`, `mptr`, `mbyte` (0), `m_ok` (false).
+
+Ten context tables `T[i]` of `2^min(CAP[i], tb)` dual slots, with
+`CAP = [17, 22, 22, 22, 22, 22, 22, 22, 12, 20]`; `mask[i]` = size − 1.
+Context hashes (recomputed after every byte, and once at the start):
+
+```
+col   = min(len(hist) − line_start, 255)
+above = hist[prev_line_start + col] if prev_line_start + col < line_start, else 0
+hash = [h32(1, c4 & 0xFF), h32(2, c4 & 0xFFFF), h32(3, c4 & 0xFFFFFF), h32(4, c4),
+        h32(h32(6, c4), c8 & 0xFFFF), h32(7, word), h32(h32(8, word), word_prev),
+        h32(9, (above << 8) | col), 0, h32(10, c4 & 0xFFFF0000)]
+```
+
+At `bpos` 0 and 4: `base[i] = (h32(hash[i], salt) << 4) & mask[i]` with
+`salt = 0` at bpos 0 and `salt = c0` at bpos 4 (also at the start).
+
+Mixer weights: `W1` of 4·256·22 and `W2` of 256·8·22 entries (i32, all 8192).
+Match counters `M[0..64]`. Two APMs: `A1` with 256 contexts and `A2` with
+65536, each context 33 u16 entries, entry j = `squash((j − 16)·128)·16`.
+
+**A.4 Predicting one bit.**
+
+1. `j = c0` if bpos < 4, else `(1 << (bpos−4)) | (c0 & ((1 << (bpos−4)) − 1))`.
+   For each i: `idx[i] = base[i] | j`, e = `T[i][idx[i]]`;
+   `s[2i] = stretch[(e >> 8) & 0xFFF]`, `s[2i+1] = stretch[e >> 20]`.
+2. If `mlen > 0` and `m_ok`: `expected = (mbyte >> (7 − bpos)) & 1`,
+   `mc = min(mlen, 15)·2 + expected`, `s[20] = stretch[M[mc] >> 20]`;
+   otherwise `s[20] = 0` and there is no `mc`. `s[21] = 256`.
+3. `mlb = 0` if not `m_ok`, else 0, 1, 2, 3 for mlen = 0, 1..15, 16..31, ≥ 32.
+   Mixer 1 uses the 22 weights of `W1` at `(mlb·256 + c0)·22`, mixer 2 those
+   of `W2` at `((c4 & 0xFF)·8 + bpos)·22`. With 64-bit dot products:
+   `d1 = clamp(Σ s[k]·w1[k] >> 16, −2047, 2047)`, likewise `d2`;
+   `pm1 = clamp(squash(d1), 1, 4095)`, `pm2 = clamp(squash(d2), 1, 4095)`,
+   `pm = clamp(squash((d1 + d2) >> 1), 1, 4095)`.
+4. APM refinement, for A1 with context `c0` and A2 with context
+   `c0 | (c4 & 0xFF) << 8`: `v = stretch[pm] + 2048`, `lo = v >> 7`,
+   `w = v & 127`; with `t` the context's 33 entries,
+   `p = (t[lo]·(128 − w) + t[lo+1]·w) >> 11`; remember `t[lo + (w >> 6)]`
+   for the update. Final `P = clamp((3·p1 + 5·p2 + 4) >> 3, 1, 4095)`: the
+   probability, in 1/4096, that the bit is 1.
+
+**A.5 Coding a bit** y with probability P. Coder state `x1 = 0`,
+`x2 = 2³²−1` (u32); the decoder also keeps `x`, the first four input bytes
+read big-endian (bytes past the end read as 0).
+`xmid = x1 + ((x2 − x1)·P >> 12)` (64-bit product). The decoder sets
+`y = 1 if x ≤ xmid`. Then `x2 = xmid` if y = 1, else `x1 = xmid + 1`. While
+the top bytes of x1 and x2 are equal: the encoder outputs `x2 >> 24`; both
+shift: `x1 = x1 << 8`, `x2 = (x2 << 8) | 255`, and the decoder sets
+`x = (x << 8) | next input byte`. After the last bit the encoder outputs
+`x1` as four big-endian bytes.
+
+**A.6 Updating after bit y.**
+
+1. Update every `T[i][idx[i]]` (dual slot) and, if there is an `mc`, `M[mc]`.
+2. With `e1 = (y << 12) − pm1`: each mixer-1 weight
+   `w = clamp(w + (s[k]·e1 >> 13), −2²², 2²²)`; mixer 2 likewise with
+   `e2 = (y << 12) − pm2`.
+3. Each APM: `t += ((y ? 65535 : 0) − t) >> 7` on the remembered entry.
+4. `c0 = (c0 << 1) | y`, `bpos += 1`. If `m_ok`, `mlen > 0` and
+   `(mbyte >> (8 − bpos)) ≠ c0`, set `m_ok = false`.
+5. If bpos = 8: the byte b = `c0 & 0xFF` is complete; do A.7, then
+   `c0 = 1`, `bpos = 0`, recompute the hashes and bases. Else if bpos = 4,
+   recompute the bases.
+
+**A.7 After each byte** b (with p = len(hist) after appending b):
+
+1. Append b to `hist`; `c8 = (c8 << 8) | (c4 >> 24)`; `c4 = (c4 << 8) | b`.
+2. If b is an ASCII letter or digit or b ≥ 0x80:
+   `word = h32(word ^ lowercase(b), 0x5BD1E995)`; else if `word ≠ 0`:
+   `word_prev = word`, `word = 0`. If b = 0x0A: `prev_line_start = line_start`,
+   `line_start = p`.
+3. If `mlen > 0`, `mptr < p − 1` and `hist[mptr] = b`: `mlen = min(mlen+1, 65535)`,
+   `mptr += 1`; else `mlen = 0`.
+4. If p ≥ 6: h = 0, then `h = h32(h, x)` for each of the last six bytes, oldest
+   first; `slot = h & (2^tb − 1)`. If `mlen = 0`: `c = mtab[slot]`; if
+   0 < c < p, let l be the number of equal bytes going backwards,
+   `hist[c−1−k] = hist[p−1−k]` for k = 0.., stopping at 64 or at k = c; if
+   l ≥ 6: `mlen = l`, `mptr = c`. Then `mtab[slot] = p`.
+5. If `mlen > 0` and `mptr < p`: `mbyte = hist[mptr] | 256`, `m_ok = true`;
+   else `mlen = 0`, `m_ok = false`.
+
+## Appendix B. Filters
+
+Filters are applied to each chunk separately, with positions counted from the
+chunk's start; decoding undoes them after decompression.
+
+**x86 (filter 1).** Scan positions i = 0, 1, … while i + 5 ≤ length. If the
+byte at i is E8 or E9: read the little-endian u32 x at i+1. If `x >> 24` is 00
+or FF, replace it by y: `y = x + (i + 5)` when encoding, `x − (i + 5)` when
+decoding (mod 2³²), then `y &= 0x01FFFFFF` and, if bit 24 of y is set,
+`y |= 0xFE000000`. In either case continue at i + 5 (the four operand bytes
+are never examined as opcodes). Otherwise continue at i + 1.
+
+**arm64 (filter 2).** For every 4-byte aligned word w (little-endian) with
+`w >> 26 = 0b100101` (the BL instruction): with `pc = i / 4`, replace the low
+26 bits by `(imm + pc) mod 2²⁶` when encoding, `(imm − pc) mod 2²⁶` when
+decoding. A trailing partial word is left alone.
+
+**delta(n) (filter 3, parameter n = 1..16).** Encoding replaces each byte at
+i ≥ n by `byte[i] − byte[i−n]` (mod 256), working from the end; decoding adds
+`byte[i−n]` from the start.
+
+## Appendix C. The Reed–Solomon code of the recovery section
+
+Shards are byte strings of Z bytes (Z a multiple of 64). Each 64-byte block of
+a shard holds 32 elements of GF(2¹⁶): the low bytes of elements 0..31, then
+their high bytes. The code is the "Leopard" construction (Lin–Chung–Han
+additive FFT over a Cantor basis); this appendix defines it completely.
+
+**C.1 Field and tables.** GF(2¹⁶) with the polynomial `x¹⁶ + x⁵ + x³ + x² + 1`
+(0x1002D). Let MOD = 65535, `addm(a,b)` = (a + b) folded once
+(`s = a + b; (s + (s >> 16)) & 0xFFFF`), `subm(a,b)` likewise for a − b
+(`d = a − b mod 2³²; (d + (d >> 16)) & 0xFFFF`). Logarithms are taken in the
+Cantor basis
+`B = [0x0001, 0xACCA, 0x3C0E, 0x163E, 0xC582, 0xED2E, 0x914C, 0x4012,
+0x6C98, 0x10D8, 0x6A72, 0xB900, 0xFDB8, 0xFB34, 0xFF38, 0x991E]`:
+
+```
+state = 1; for i in 0..MOD: exp[state] = i; state <<= 1;
+           if state ≥ 65536: state ^= 0x1002D
+exp[0] = MOD
+log[0] = 0; for i in 0..16: for j in 0..2^i: log[j + 2^i] = log[j] ^ B[i]
+for i in 0..65536: log[i] = exp[log[i]]
+for i in 0..65536: exp[log[i]] = i
+exp[MOD] = exp[0]
+mul(x, logm) = 0 if x = 0, else exp[addm(log[x], logm)]
+```
+
+Skew factors `skew[0..MOD]`:
+
+```
+temp[i] = 2^(i+1) for i in 0..15
+for m in 0..15:
+    step = 2^(m+1); skew[2^m − 1] = 0
+    for i in m..15:
+        s = 2^(i+1)
+        for j = 2^m − 1, j + step, … while j < s: skew[j + s] = skew[j] ^ temp[i]
+    temp[m] = MOD − log[mul(temp[m], log[temp[m] ^ 1])]
+    for i in m+1..15: temp[i] = mul(temp[i], addm(log[temp[i] ^ 1], temp[m]))
+for i in 0..MOD: skew[i] = log[skew[i]]
+```
+
+`logwalsh = log` with `logwalsh[0] = 0`, transformed by `fwht(·, 65536)`, where
+`fwht(d, t)` is the Walsh–Hadamard transform modulo MOD: for dist = 1, 4, 16,
+… while 4·dist ≤ 65536, for each r = 0, 4·dist, … below t, for each
+o in r..r+dist with indices a = o, b = o+dist, c = o+2dist, e = o+3dist:
+`s0 = addm(d[a], d[b]), d0 = subm(d[a], d[b]), s1 = addm(d[c], d[e]),
+d1 = subm(d[c], d[e])`, then `d[a] = addm(s0, s1)`, `d[b] = addm(d0, d1)`,
+`d[c] = subm(s0, s1)`, `d[e] = subm(d0, d1)`.
+
+**C.2 Transforms** on a working array `W` of shards, applied elementwise.
+`muladd(X, Y, logm)`: X ^= mul(Y, logm) for each element pair.
+
+```
+FFT(pos, size, trunc, delta):
+    for dist = size/2, size/4, …, 1:
+        for r = 0, 2·dist, … below trunc:
+            logm = skew[r + dist + delta − 1]
+            for i in r..r+dist: a = W[pos+i], b = W[pos+i+dist]
+                if logm ≠ MOD: muladd(a, b, logm)
+                b ^= a
+IFFT(pos, size, trunc, delta): the same with dist = 1, 2, …, size/2, and in
+    each pair first b ^= a, then (if logm ≠ MOD) muladd(a, b, logm)
+```
+
+**C.3 Rate.** With k original and m recovery shards and K, M the powers of
+two at or above them: the code uses *high rate* if K > M, or K = M and k ≤ m;
+otherwise *low rate*. (Lode requires k, m ≤ 65536 and min(K, M) + max(k, m)
+≤ 65536.)
+
+**C.4 Encoding.** Recovery shards are `W[0..m]` after:
+
+- *High rate*, chunk C = M: `W` holds the originals at 0..k, padded with zero
+  shards to a multiple of C. `IFFT(0, C, min(k, C), C)`; then for each further
+  full chunk at c: `IFFT(c, C, C, c + C)`, `W[0..C] ^= W[c..c+C]`; for a final
+  partial chunk with l = k mod C originals at c: `IFFT(c, C, l, c + C)` and the
+  same XOR. Finally `FFT(0, C, m, 0)`.
+- *Low rate*, chunk C = K: originals at 0..k, zeros to C. `IFFT(0, C, k, 0)`;
+  copy `W[0..C]` to every further chunk below m; for each full chunk at c below
+  m: `FFT(c, C, C, c + C)`; for a final partial chunk (m mod C = l > 0):
+  `FFT(c, C, l, c + C)`.
+
+**C.5 Decoding** (restoring lost originals; at least k shards survive).
+Positions: high rate puts recovery shards at 0..m and originals at M..M+k
+(E = M + k, the gap is m..M); low rate puts originals at 0..k and recovery
+shards at K..K+m (E = K + m, the gap is k..K). Let N be the power of two at or
+above E. `er[0..65536]` is 1 at every lost original or recovery position,
+0 at every present one and 0 elsewhere, except: for high rate the gap
+positions are 1; for low rate every position from E on is 1 (its gap stays
+0). Evaluate the error locator: `fwht(er, E)` (high rate) or
+`fwht(er, 65536)` (low rate), then `er[i] = addm(p mod 2¹⁶, p >> 16)` with
+`p = er[i]·logwalsh[i]` for all i, then `fwht(er, 65536)`. Multiply each
+present shard by `er[i]` (as a logarithm: mul(x, er[i])), zero the lost shards,
+the gap and positions E..N; `IFFT(0, N, E, 0)`; take the formal derivative
+(for i = 1..N−1: `W[i − w .. i] ^= W[i .. i + w]` with w the lowest set bit
+of i); `FFT(0, N, E, 0)`; then each lost original at position q is
+`mul(W[q], MOD − er[q])`.
