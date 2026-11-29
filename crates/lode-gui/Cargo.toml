@@ -16,7 +16,7 @@ path = "src/main.rs"
 lode-core = { path = "../lode-core" }
 # Only what the app uses: OpenGL rendering through winit (X11 and Wayland),
 # the bundled fonts, the clipboard and screen reader support (AccessKit).
-eframe = { version = "0.37", default-features = false, features = ["glow", "wgpu", "x11", "wayland", "default_fonts", "clipboard", "accesskit"] }
+eframe = { version = "0.37", default-features = false, features = ["glow", "x11", "wayland", "default_fonts", "clipboard", "accesskit"] }
 # Bundled monochrome icon/emoji fonts (Lode uses them for UI icons).
 egui = { version = "0.37", features = ["monochrome_emoji_fonts"] }
 # Same winit as eframe; used to pick the X11 backend (drag and drop, window icon).

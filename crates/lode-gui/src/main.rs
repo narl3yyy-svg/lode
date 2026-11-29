@@ -130,17 +130,12 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if std::env::var("LODE_RENDERER").is_ok_and(|v| v == "software" || v == "gl") {
-        return finish(run(launch, eframe::Renderer::Glow));
+    // OpenGL (through EGL or GLX) works on every Linux desktop and in VMs;
+    // without a GPU driver, Mesa's software renderer takes over below.
+    let result = run(launch, eframe::Renderer::Glow);
+    if std::env::var("LODE_RENDERER").is_ok_and(|v| v == "software") {
+        return finish(result);
     }
-    let result = match run(launch.clone(), eframe::Renderer::Wgpu) {
-        Err(e) => {
-            // Vulkan/wgpu unavailable (old GPU, VM, or GPU memory full): OpenGL.
-            eprintln!("lode-gui: GPU renderer unavailable ({e}); trying OpenGL");
-            run(launch, eframe::Renderer::Glow)
-        }
-        ok => ok,
-    };
     match result {
         Err(e) => {
             // Last resort: Mesa's software OpenGL needs no GPU at all. The

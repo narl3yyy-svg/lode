@@ -4,4 +4,6 @@
 /fuzz/artifacts
 *.lode
 !tests/**/*.lode
+!crates/*/tests/corpus/*.lode
+/dist
 /fuzz/Cargo.lock
