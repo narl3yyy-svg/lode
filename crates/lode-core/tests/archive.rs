@@ -142,7 +142,9 @@ fn snapshot(root: &Path) -> BTreeMap<Vec<u8>, Node> {
                 .map(|l| {
                     l.into_iter()
                         .filter(|n| n.starts_with(b"user."))
-                        .map(|n| (String::from_utf8_lossy(&n).into_owned(), lode::sys::xattr_get(&p, &n).unwrap().unwrap()))
+                        .map(|n| {
+                            (String::from_utf8_lossy(&n).into_owned(), lode::sys::xattr_get(&p, &n).unwrap().unwrap())
+                        })
                         .collect()
                 })
                 .unwrap_or_default();

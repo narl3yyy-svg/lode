@@ -71,7 +71,7 @@ impl Chunker {
     /// the BLAKE3 extendable output function.
     pub fn new(seed: &[u8; 32], params: ChunkParams) -> Self {
         let mut bytes = [0u8; 256 * 8];
-        blake3::Hasher::new_keyed(seed).update(b"lode gear table").finalize_xof().fill(&mut bytes);
+        crate::blake3::Hasher::new_keyed(seed).update(b"lode gear table").finalize_xof(&mut bytes);
         let mut gear = Box::new([0u64; 256]);
         for (i, g) in gear.iter_mut().enumerate() {
             let mut b = [0u8; 8];

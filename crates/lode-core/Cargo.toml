@@ -12,7 +12,7 @@ authors.workspace = true
 name = "lode"
 
 [dependencies]
-blake3 = { version = "1.5", features = ["rayon"] }
+
 zstd = { version = "0.13", default-features = false, features = ["arrays", "zdict_builder"] }
 chacha20poly1305 = { version = "0.10", features = ["std"] }
 argon2 = { version = "0.5", features = ["std"] }
@@ -24,3 +24,6 @@ curve25519-dalek = "4.1"
 sha2 = "0.10"
 reed-solomon-simd = "3"
 
+
+[dev-dependencies]
+blake3 = "1.5"

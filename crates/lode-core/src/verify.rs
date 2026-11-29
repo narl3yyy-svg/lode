@@ -6,7 +6,6 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-
 use crate::catalog::{decode_catalog, DataInfo, Generation, Index, Kind, RecordInfo, Segment};
 use crate::crypto::{unlock, Credential, Keys};
 use crate::error::{Error, IoContext, Result};
@@ -40,15 +39,15 @@ pub fn verify(archive: &Archive, progress: Option<&Arc<Progress>>) -> Result<Ver
     let idx = archive.index();
     let mut rep = VerifyReport { records: idx.records.len() as u64, ..Default::default() };
     let results: Vec<(u64, std::result::Result<u64, String>)> = crate::par::map(&idx.records, |r| {
-            let res = match r.rtype {
-                RecordType::Data => archive.load_block(r.seq).map(|b| b.raw.len() as u64),
-                RecordType::Catalog => archive.catalog(r.seq).map(|_| 0),
-                RecordType::Index => Ok(0),
-            };
-            if let Some(p) = progress {
-                p.bytes_read.fetch_add(r.len, Ordering::Relaxed);
-            }
-            (r.seq, res.map_err(|e| e.to_string()))
+        let res = match r.rtype {
+            RecordType::Data => archive.load_block(r.seq).map(|b| b.raw.len() as u64),
+            RecordType::Catalog => archive.catalog(r.seq).map(|_| 0),
+            RecordType::Index => Ok(0),
+        };
+        if let Some(p) = progress {
+            p.bytes_read.fetch_add(r.len, Ordering::Relaxed);
+        }
+        (r.seq, res.map_err(|e| e.to_string()))
     });
     let mut bad_blocks = std::collections::HashSet::new();
     for (seq, res) in results {

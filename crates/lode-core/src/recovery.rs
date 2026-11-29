@@ -28,7 +28,6 @@ use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
 
-
 use crate::bytes::{ByteReader, ByteWriter};
 use crate::error::{Error, Result};
 use crate::format::{Trailer, RECOVERY_MAGIC, TRAILER_LEN};
@@ -50,7 +49,7 @@ type Encoded = (u64, Vec<ShardHash>, Vec<Vec<u8>>);
 
 fn shard_hash(data: &[u8]) -> ShardHash {
     let mut h = [0u8; ENTRY];
-    h.copy_from_slice(&blake3::hash(data).as_bytes()[..ENTRY]);
+    h.copy_from_slice(&crate::blake3::hash(data).as_bytes()[..ENTRY]);
     h
 }
 
@@ -158,7 +157,7 @@ impl Layout {
         w.raw(archive_id);
         w.u64(self.table_bytes());
         w.zeros(16);
-        let h = blake3::hash(&w.buf);
+        let h = crate::blake3::hash(&w.buf);
         w.raw(h.as_bytes());
         w.into_inner()
     }
@@ -167,7 +166,7 @@ impl Layout {
         if b.len() < HEADER_LEN as usize || b[..8] != RECOVERY_MAGIC {
             return Err(Error::corrupt("recovery header not found"));
         }
-        if blake3::hash(&b[..96]).as_bytes() != &b[96..128] {
+        if crate::blake3::hash(&b[..96]).as_bytes() != &b[96..128] {
             return Err(Error::corrupt("recovery header checksum mismatch"));
         }
         let mut r = ByteReader::new(&b[8..96]);
@@ -197,7 +196,7 @@ impl Layout {
                 out.extend_from_slice(h);
             }
             out.resize(start + GROUP * ENTRY, 0);
-            let gh = blake3::hash(&out[start..]);
+            let gh = crate::blake3::hash(&out[start..]);
             out.extend_from_slice(gh.as_bytes());
         }
         out
@@ -212,7 +211,7 @@ impl Layout {
             let end = start + GROUP_BYTES as usize;
             let in_group = (entries - g * GROUP).min(GROUP);
             let ok = end <= b.len()
-                && blake3::hash(&b[start..start + GROUP * ENTRY]).as_bytes() == &b[start + GROUP * ENTRY..end];
+                && crate::blake3::hash(&b[start..start + GROUP * ENTRY]).as_bytes() == &b[start + GROUP * ENTRY..end];
             for i in 0..in_group {
                 out.push(ok.then(|| {
                     let mut h = [0u8; ENTRY];
@@ -283,19 +282,19 @@ pub fn protect(file: &mut File, trailer: &Trailer, ppm: u32) -> Result<Trailer> 
         let stripes = read_batch(file, &l, s0, s1)?;
         let numbered: Vec<(usize, &_)> = stripes.iter().enumerate().collect();
         let results: Vec<Result<Encoded>> = crate::par::map(&numbered, |&(i, shards)| {
-                let st = s0 + i as u64;
-                if shards.iter().any(|(_, full)| !full) {
-                    return Err(Error::corrupt("protected region is shorter than expected"));
-                }
-                let hashes: Vec<ShardHash> = shards.iter().map(|(s, _)| shard_hash(s)).collect();
-                let parity = reed_solomon_simd::encode(
-                    shards.len(),
-                    l.parity(st) as usize,
-                    shards.iter().map(|(s, _)| s.as_slice()),
-                )
-                .map_err(|e| Error::Io(io::Error::other(format!("reed-solomon: {e}"))))?;
-                Ok((st, hashes, parity))
-            });
+            let st = s0 + i as u64;
+            if shards.iter().any(|(_, full)| !full) {
+                return Err(Error::corrupt("protected region is shorter than expected"));
+            }
+            let hashes: Vec<ShardHash> = shards.iter().map(|(s, _)| shard_hash(s)).collect();
+            let parity = reed_solomon_simd::encode(
+                shards.len(),
+                l.parity(st) as usize,
+                shards.iter().map(|(s, _)| s.as_slice()),
+            )
+            .map_err(|e| Error::Io(io::Error::other(format!("reed-solomon: {e}"))))?;
+            Ok((st, hashes, parity))
+        });
         for r in results {
             let (st, hashes, parity) = r?;
             for (k, h) in hashes.into_iter().enumerate() {

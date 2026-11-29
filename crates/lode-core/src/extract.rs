@@ -22,7 +22,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::Arc;
 
-
 use crate::catalog::{Entry, Kind, Segment};
 use crate::error::{Error, IoContext, Result};
 use crate::reader::{Archive, Block};

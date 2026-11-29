@@ -16,9 +16,9 @@
 //!   associated data. Tampering, truncation or swapping records between
 //!   archives is detected.
 
+use crate::zeroize::{Zeroize, Zeroizing};
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{Key, Tag, XChaCha20Poly1305, XNonce};
-use crate::zeroize::{Zeroize, Zeroizing};
 
 use crate::bytes::{ByteReader, ByteWriter};
 use crate::error::{Error, Result};
@@ -124,14 +124,14 @@ pub struct Keys {
 impl Keys {
     /// Keys for an unencrypted archive.
     pub fn plain() -> Self {
-        Self { record: None, chunk_id: None, gear: Zeroizing::new(blake3::derive_key(CTX_GEAR_PLAIN, b"")) }
+        Self { record: None, chunk_id: None, gear: Zeroizing::new(crate::blake3::derive_key(CTX_GEAR_PLAIN, b"")) }
     }
 
     pub fn from_data_key(dk: &DataKey) -> Self {
         Self {
-            record: Some(Zeroizing::new(blake3::derive_key(CTX_RECORD, &dk.0[..]))),
-            chunk_id: Some(Zeroizing::new(blake3::derive_key(CTX_CHUNK_ID, &dk.0[..]))),
-            gear: Zeroizing::new(blake3::derive_key(CTX_GEAR, &dk.0[..])),
+            record: Some(Zeroizing::new(crate::blake3::derive_key(CTX_RECORD, &dk.0[..]))),
+            chunk_id: Some(Zeroizing::new(crate::blake3::derive_key(CTX_CHUNK_ID, &dk.0[..]))),
+            gear: Zeroizing::new(crate::blake3::derive_key(CTX_GEAR, &dk.0[..])),
         }
     }
 
@@ -147,9 +147,9 @@ impl Keys {
     pub fn chunk_id(&self, data: &[u8]) -> [u8; 32] {
         let h = match &self.chunk_id {
             Some(k) => {
-                let mut hasher = blake3::Hasher::new_keyed(k);
+                let mut hasher = crate::blake3::Hasher::new_keyed(k);
                 if data.len() >= 1 << 20 {
-                    hasher.update_rayon(data);
+                    hasher.update_parallel(data);
                 } else {
                     hasher.update(data);
                 }
@@ -157,9 +157,9 @@ impl Keys {
             }
             None => {
                 if data.len() >= 1 << 20 {
-                    blake3::Hasher::new().update_rayon(data).finalize()
+                    crate::blake3::Hasher::new().update_parallel(data).finalize()
                 } else {
-                    blake3::hash(data)
+                    crate::blake3::hash(data)
                 }
             }
         };
@@ -285,7 +285,7 @@ impl KeySlot {
         material[..32].copy_from_slice(shared);
         material[32..64].copy_from_slice(eph);
         material[64..].copy_from_slice(recipient);
-        Zeroizing::new(blake3::derive_key(CTX_X25519, &material[..]))
+        Zeroizing::new(crate::blake3::derive_key(CTX_X25519, &material[..]))
     }
 
     pub fn kind_name(&self) -> &'static str {
@@ -396,7 +396,7 @@ pub struct PublicKey(pub [u8; 32]);
 pub struct SecretKey(Zeroizing<[u8; 32]>);
 
 fn key_check(prefix: &str, key: &[u8; 32]) -> [u8; 4] {
-    let mut h = blake3::Hasher::new();
+    let mut h = crate::blake3::Hasher::new();
     h.update(b"lode key checksum");
     h.update(prefix.as_bytes());
     h.update(key);
@@ -577,7 +577,7 @@ mod tests {
     fn chunk_ids_keyed() {
         let a = Keys::plain().chunk_id(b"x");
         let b = Keys::from_data_key(&DataKey::generate().unwrap()).chunk_id(b"x");
-        assert_eq!(a, *blake3::hash(b"x").as_bytes());
+        assert_eq!(a, *crate::blake3::hash(b"x").as_bytes());
         assert_ne!(a, b);
     }
 

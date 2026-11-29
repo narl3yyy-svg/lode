@@ -12,6 +12,7 @@
 //! * [`verify::verify`], [`recovery::check`] and [`verify::salvage`] for
 //!   integrity checking and repair.
 
+pub mod blake3;
 pub mod bytes;
 pub mod catalog;
 pub mod chunker;

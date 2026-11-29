@@ -10,7 +10,10 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 #[derive(Debug)]
 pub enum Error {
     Io(io::Error),
-    PathIo { path: PathBuf, err: io::Error },
+    PathIo {
+        path: PathBuf,
+        err: io::Error,
+    },
     NotAnArchive,
     /// Format version found, and the newest this build reads.
     UnsupportedVersion(u16, u16),

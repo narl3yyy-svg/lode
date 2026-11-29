@@ -68,7 +68,7 @@ impl Header {
         }
         let total = w.len() + 32;
         w.buf[12..16].copy_from_slice(&(total as u32).to_le_bytes());
-        let h = blake3::hash(&w.buf);
+        let h = crate::blake3::hash(&w.buf);
         w.raw(h.as_bytes());
         w.into_inner()
     }
@@ -92,7 +92,7 @@ impl Header {
         }
         let buf = &buf[..len];
         let (body, hash) = buf.split_at(len - 32);
-        if blake3::hash(body).as_bytes() != hash {
+        if crate::blake3::hash(body).as_bytes() != hash {
             return Err(Error::corrupt("header checksum mismatch"));
         }
         let mut r = ByteReader::new(body);
@@ -174,10 +174,10 @@ impl RecordHeader {
 }
 
 fn record_hash(head32: &[u8], payload: &[u8]) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
+    let mut h = crate::blake3::Hasher::new();
     h.update(head32);
     if payload.len() >= 1 << 20 {
-        h.update_rayon(payload);
+        h.update_parallel(payload);
     } else {
         h.update(payload);
     }
@@ -402,7 +402,7 @@ impl Trailer {
         w.u64(self.recovery_len);
         w.u64(self.generation);
         w.zeros(8);
-        let h = blake3::hash(&w.buf);
+        let h = crate::blake3::hash(&w.buf);
         w.raw(h.as_bytes());
         let mut out = [0u8; TRAILER_LEN];
         out.copy_from_slice(&w.buf);
@@ -414,7 +414,7 @@ impl Trailer {
             return Err(Error::corrupt("trailer not found"));
         }
         let b = &b[..TRAILER_LEN];
-        if blake3::hash(&b[..96]).as_bytes() != &b[96..] {
+        if crate::blake3::hash(&b[..96]).as_bytes() != &b[96..] {
             return Err(Error::corrupt("trailer checksum mismatch"));
         }
         let mut r = ByteReader::new(&b[8..96]);

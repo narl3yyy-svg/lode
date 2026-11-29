@@ -11,8 +11,8 @@
 //! Only ed25519 keys work this way: RSA and ECDSA keys cannot do an X25519
 //! key exchange.
 
-use ssh_key::{HashAlg, PrivateKey};
 use crate::zeroize::Zeroizing;
+use ssh_key::{HashAlg, PrivateKey};
 
 use crate::crypto::{PublicKey, SecretKey};
 use crate::error::{Error, Result};
