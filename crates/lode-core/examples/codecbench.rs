@@ -7,7 +7,7 @@ fn main() {
     println!("{}: {} bytes", path, data.len());
     for level in [3, 12, 19, 22] {
         let t = Instant::now();
-        let c = zstd::bulk::compress(&data, level).unwrap();
+        let c = lode::zstd::compress(&data, &lode::zstd::Params::level(level));
         println!("zstd-{level:<2}  {:>10}  {:.2}s", c.len(), t.elapsed().as_secs_f64());
     }
     let tb = lode::codec::cm::table_bits_for(data.len());

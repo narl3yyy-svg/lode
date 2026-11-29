@@ -12,8 +12,6 @@
 //! payload. Records can therefore be found and validated by scanning, even if
 //! the index is lost.
 
-use std::io::Read;
-
 use crate::bytes::{ByteReader, ByteWriter};
 use crate::codec::{Codec, Filter, MAX_BLOCK_RAW};
 use crate::crypto::{KeySlot, Keys, NONCE_LEN, TAG_LEN};
@@ -323,7 +321,7 @@ impl DataBody {
 pub fn encode_meta(raw: &[u8]) -> Result<Vec<u8>> {
     let mut w = ByteWriter::new();
     w.u8(1);
-    let comp = zstd::bulk::compress(raw, 9)?;
+    let comp = crate::zstd::compress(raw, &crate::zstd::Params::level(9));
     if comp.len() < raw.len() {
         w.u8(1);
         w.u64(raw.len() as u64);
@@ -354,14 +352,7 @@ pub fn decode_meta(body: &[u8]) -> Result<Vec<u8>> {
     }
     let out = match codec {
         0 => data.to_vec(),
-        1 => {
-            let mut out = Vec::new();
-            zstd::stream::read::Decoder::new(data)?
-                .take(raw_len + 1)
-                .read_to_end(&mut out)
-                .map_err(|e| Error::corrupt(format!("metadata zstd: {e}")))?;
-            out
-        }
+        1 => crate::zstd::decompress(data, raw_len as usize)?,
         c => return Err(Error::corrupt(format!("unknown metadata codec {c}"))),
     };
     if out.len() as u64 != raw_len {

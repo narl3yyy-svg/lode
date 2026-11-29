@@ -102,39 +102,17 @@ pub struct Encoded {
 // zstd
 
 fn zstd_compress(data: &[u8], level: i32) -> Result<Vec<u8>> {
-    use zstd::zstd_safe::CParameter;
-    let mut c = zstd::bulk::Compressor::new(level)?;
-    c.set_parameter(CParameter::ChecksumFlag(false))?;
-    c.set_parameter(CParameter::ContentSizeFlag(true))?;
-    if data.len() > (4 << 20) && level >= 9 {
-        let wlog = (usize::BITS - (data.len() - 1).leading_zeros()).clamp(20, 27);
-        c.set_parameter(CParameter::WindowLog(wlog))?;
-        c.set_parameter(CParameter::EnableLongDistanceMatching(true))?;
-    }
-    Ok(c.compress(data)?)
+    Ok(crate::zstd::compress(data, &crate::zstd::Params::level(level)))
 }
 
 fn zstd_decompress(data: &[u8], raw_len: usize) -> Result<Vec<u8>> {
-    use zstd::zstd_safe::DParameter;
-    let mut d = zstd::bulk::Decompressor::new()?;
-    d.set_parameter(DParameter::WindowLogMax(27))?;
-    let out = d.decompress(data, raw_len).map_err(|e| Error::corrupt(format!("zstd: {e}")))?;
-    Ok(out)
+    crate::zstd::decompress(data, raw_len)
 }
 
 /// Decode a whole zstd stream (one or more frames, skippable frames
 /// allowed), refusing to produce more than `limit` bytes.
 pub fn zstd_decode_frames(data: &[u8], limit: usize) -> Result<Vec<u8>> {
-    use std::io::Read;
-    let mut out = Vec::new();
-    zstd::stream::read::Decoder::new(data)?
-        .take(limit as u64 + 1)
-        .read_to_end(&mut out)
-        .map_err(|e| Error::corrupt(format!("zstd: {e}")))?;
-    if out.len() > limit {
-        return Err(Error::corrupt("zstd: output larger than allowed"));
-    }
-    Ok(out)
+    crate::zstd::decompress(data, limit)
 }
 
 // ---------------------------------------------------------------------------

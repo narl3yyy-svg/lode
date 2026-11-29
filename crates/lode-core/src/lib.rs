@@ -34,6 +34,7 @@ pub mod tmp;
 pub mod verify;
 pub mod writer;
 pub mod zeroize;
+pub mod zstd;
 
 #[cfg(test)]
 pub(crate) mod testrand;
