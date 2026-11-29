@@ -28,6 +28,7 @@ pub struct Paths {
     pub mime_xml: PathBuf,
     pub menu_compress: PathBuf,
     pub menu_archive: PathBuf,
+    pub menu_other: PathBuf,
 }
 
 pub fn paths() -> Paths {
@@ -39,6 +40,7 @@ pub fn paths() -> Paths {
         mime_xml: d.join("mime/packages/lode.xml"),
         menu_compress: d.join("kio/servicemenus/lode-compress.desktop"),
         menu_archive: d.join("kio/servicemenus/lode-archive.desktop"),
+        menu_other: d.join("kio/servicemenus/lode-other-archives.desktop"),
     }
 }
 
@@ -92,6 +94,16 @@ fn refresh() {
     run_quiet("kbuildsycoca6", &[]);
 }
 
+/// Archive formats Lode opens and extracts through libarchive.
+pub const OTHER_ARCHIVE_TYPES: &str = "application/zip;application/x-zip-compressed;application/x-7z-compressed;\
+application/vnd.rar;application/x-rar;application/x-rar-compressed;application/x-tar;application/x-compressed-tar;\
+application/x-bzip-compressed-tar;application/x-bzip2-compressed-tar;application/x-xz-compressed-tar;\
+application/x-zstd-compressed-tar;application/x-lzma-compressed-tar;application/x-lz4-compressed-tar;\
+application/x-lzip-compressed-tar;application/x-tarz;application/gzip;application/x-gzip;application/x-bzip;\
+application/x-bzip2;application/x-xz;application/zstd;application/x-lzma;application/x-lz4;application/x-cpio;\
+application/x-iso9660-image;application/x-cd-image;application/x-archive;application/vnd.debian.binary-package;\
+application/x-rpm;application/x-lha;application/vnd.ms-cab-compressed;application/x-xar;application/java-archive;";
+
 fn mime_xml() -> String {
     r#"<?xml version="1.0" encoding="UTF-8"?>
 <mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
@@ -119,7 +131,7 @@ Exec={exe} %F
 Icon=lode
 Terminal=false
 Categories=Utility;Archiving;Compression;
-MimeType=application/x-lode;
+MimeType=application/x-lode;{OTHER_ARCHIVE_TYPES}
 Keywords=archive;compress;zip;rar;7z;backup;encrypt;extract;
 StartupNotify=true
 StartupWMClass=lode
@@ -136,7 +148,7 @@ fn compress_menu(exe: &Path) -> String {
 Type=Service
 X-KDE-ServiceTypes=KonqPopupMenu/Plugin
 MimeType=all/all;
-X-KDE-Protocols=file
+X-KDE-Protocols=file,desktop
 Actions=lodeQuick;lodePassword;lodeOptions;
 X-KDE-Submenu=Lode
 X-KDE-Priority=TopLevel
@@ -168,7 +180,7 @@ fn archive_menu(exe: &Path) -> String {
 Type=Service
 X-KDE-ServiceTypes=KonqPopupMenu/Plugin
 MimeType=application/x-lode;
-X-KDE-Protocols=file
+X-KDE-Protocols=file,desktop
 Actions=lodeExtractHere;lodeExtractTo;lodeOpen;lodeVerify;
 X-KDE-Submenu=Lode
 X-KDE-Priority=TopLevel
@@ -194,6 +206,43 @@ Exec={e} open %f
 Name=Verify archive
 Icon=security-high
 Exec={e} verify %f
+"
+    )
+}
+
+fn other_menu(exe: &Path) -> String {
+    let e = exec_quote(exe);
+    format!(
+        "[Desktop Entry]
+Type=Service
+X-KDE-ServiceTypes=KonqPopupMenu/Plugin
+MimeType={OTHER_ARCHIVE_TYPES}
+X-KDE-Protocols=file,desktop
+Actions=lodeExtractHere;lodeExtractTo;lodeOpen;lodeConvert;
+X-KDE-Submenu=Lode
+X-KDE-Priority=TopLevel
+Icon=lode
+{MARKER}
+
+[Desktop Action lodeExtractHere]
+Name=Extract here
+Icon=archive-extract
+Exec={e} extract-here %F
+
+[Desktop Action lodeExtractTo]
+Name=Extract to…
+Icon=archive-extract
+Exec={e} extract-to %F
+
+[Desktop Action lodeOpen]
+Name=Open with Lode
+Icon=lode
+Exec={e} open %f
+
+[Desktop Action lodeConvert]
+Name=Convert to .lode
+Icon=lode
+Exec={e} convert %F
 "
     )
 }
@@ -258,9 +307,11 @@ pub fn set_context_menu(on: bool, exe: &Path) -> io::Result<()> {
         write_file(&p.mime_xml, mime_xml().as_bytes(), false)?;
         write_file(&p.menu_compress, compress_menu(exe).as_bytes(), true)?;
         write_file(&p.menu_archive, archive_menu(exe).as_bytes(), true)?;
+        write_file(&p.menu_other, other_menu(exe).as_bytes(), true)?;
     } else {
         remove(&p.menu_compress)?;
         remove(&p.menu_archive)?;
+        remove(&p.menu_other)?;
     }
     refresh();
     Ok(())
@@ -268,7 +319,7 @@ pub fn set_context_menu(on: bool, exe: &Path) -> io::Result<()> {
 
 pub fn context_menu_enabled() -> bool {
     let p = paths();
-    p.menu_compress.exists() || p.menu_archive.exists()
+    p.menu_compress.exists() || p.menu_archive.exists() || p.menu_other.exists()
 }
 
 /// Re-point existing integration files at `exe` (after installing or moving).
@@ -287,7 +338,7 @@ pub fn refresh_paths(exe: &Path) -> io::Result<()> {
 pub fn remove_all() -> io::Result<Vec<PathBuf>> {
     let p = paths();
     let mut removed = Vec::new();
-    for f in [&p.desktop, &p.icon_app, &p.icon_mime, &p.mime_xml, &p.menu_compress, &p.menu_archive] {
+    for f in [&p.desktop, &p.icon_app, &p.icon_mime, &p.mime_xml, &p.menu_compress, &p.menu_archive, &p.menu_other] {
         if f.exists() {
             remove(f)?;
             removed.push(f.clone());
@@ -396,7 +447,7 @@ mod tests {
     #[test]
     fn files_are_well_formed() {
         let exe = Path::new("/home/u/.local/bin/lode-gui");
-        for f in [desktop_entry(exe), compress_menu(exe), archive_menu(exe)] {
+        for f in [desktop_entry(exe), compress_menu(exe), archive_menu(exe), other_menu(exe)] {
             assert!(f.starts_with("[Desktop Entry]\n"));
             assert!(f.contains(MARKER));
             for line in f.lines().filter(|l| l.starts_with("Exec=")) {

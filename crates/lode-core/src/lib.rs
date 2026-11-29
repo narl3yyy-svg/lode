@@ -20,6 +20,7 @@ pub mod codec;
 pub mod crypto;
 pub mod error;
 pub mod extract;
+pub mod foreign;
 pub mod format;
 pub mod reader;
 pub mod recovery;

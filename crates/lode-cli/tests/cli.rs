@@ -157,3 +157,21 @@ fn stdout_streaming() {
     run(&["x", "-q", s(&arc), "-C", s(&out)]);
     same(&src, &out.join("src"));
 }
+
+#[test]
+fn other_formats_list_and_extract() {
+    let d = tempfile::tempdir().unwrap();
+    let src = tree(d.path());
+    let ok = Command::new("tar").args(["czf", "a.tar.gz", "src"]).current_dir(d.path()).status().unwrap();
+    assert!(ok.success());
+    let arc = d.path().join("a.tar.gz");
+    let ls = String::from_utf8(run(&["l", s(&arc)]).stdout).unwrap();
+    assert!(ls.contains("src/a.txt") && ls.contains("src/sub/b.bin"), "{ls}");
+    let out = d.path().join("out");
+    run(&["x", "-q", s(&arc), "-C", s(&out)]);
+    same(&src, &out.join("src"));
+    // Pattern selection works for other formats too.
+    let part = d.path().join("part");
+    run(&["x", "-q", s(&arc), "src/sub", "-C", s(&part)]);
+    assert!(part.join("src/sub/b.bin").exists() && !part.join("src/a.txt").exists());
+}

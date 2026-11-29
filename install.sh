@@ -43,6 +43,14 @@ fi
 section "Requirements"
 ensure_cc
 ensure_rust
+if grep -q 'libarchive\.so\.13' <<<"$(ldconfig -p 2>/dev/null)"; then
+  ok "libarchive found (for opening zip, 7z, rar, tar and other archives)"
+else
+  warn "libarchive is missing. It is needed to open zip, 7z, rar, tar and other formats."
+  if ask "Install libarchive?" y; then
+    if apt-cache show libarchive13t64 >/dev/null 2>&1; then apt_install libarchive13t64; else apt_install libarchive13; fi
+  fi
+fi
 if command -v fusermount3 >/dev/null 2>&1; then
   ok "FUSE 3 found (for browsing archives as folders)"
 else

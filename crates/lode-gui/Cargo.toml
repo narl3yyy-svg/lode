@@ -25,6 +25,7 @@ serde = { version = "1", features = ["derive"] }
 toml = "1"
 zeroize = "1.7"
 libc = "0.2"
+tempfile = "3"
 
 [features]
 # Developer aid: LODE_SHOT=out.png renders one frame to a PNG and exits

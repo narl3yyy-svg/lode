@@ -35,6 +35,7 @@ Usage:
   lode-gui extract-here ARCHIVES...
   lode-gui extract-to ARCHIVES...
   lode-gui verify ARCHIVE
+  lode-gui convert ARCHIVES...          (zip, 7z, rar, tar.* ... to .lode)
   lode-gui integrate <desktop|refresh|remove|status>
   lode-gui integrate context-menu <on|off>
   lode-gui --version";
@@ -98,6 +99,7 @@ fn parse(args: &[String]) -> Result<Launch, String> {
         "extract-here" => Launch::ExtractHere(need(paths(&args[1..]))?),
         "extract-to" => Launch::ExtractTo(need(paths(&args[1..]))?),
         "verify" => Launch::Verify(need(paths(&args[1..]))?.remove(0)),
+        "convert" => Launch::Convert(need(paths(&args[1..]))?),
         a if !a.starts_with('-') => Launch::Open(PathBuf::from(a)),
         a => return Err(format!("unknown option {a}\n\n{HELP}")),
     })

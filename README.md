@@ -105,6 +105,12 @@ light theme that follows your system:
   recovery data and an optional password, with a strength meter. Every new archive is **read
   back from disk and verified** before Lode reports success, so a failing drive is caught
   immediately.
+* **Opens other archives too:** zip, 7z, rar, tar (.gz, .xz, .zst, .bz2, …), single .gz/.xz/.zst
+  files, ISO images, cpio, cab, deb, lha and more, through the system's libarchive (the same
+  library KDE's Ark uses). Browse them, extract all or a selection, *Test* their checksums,
+  and **Convert to .lode** to add recovery data, deduplication and verification. A converted
+  password-protected archive keeps the same password. Extraction uses the same protections
+  as `.lode` archives (no `../` or absolute paths, never writing through symlinks).
 * **Lode's own file dialogs** for adding files, saving and extracting, in the same look as the
   rest of the app, with your Desktop/Documents/Downloads folders and drives in the sidebar.
 * **Browse archives** like folders, search them, open a file with a double-click, extract
@@ -112,7 +118,9 @@ light theme that follows your system:
   with one click.
 * **Right-click menu in Dolphin.** A **Lode** submenu offers
   *Compress here (.lode)*, *Compress with password…* and *Compress to…* on any files, and
-  *Extract here*, *Extract to…*, *Open with Lode* and *Verify archive* on `.lode` files.
+  *Extract here*, *Extract to…*, *Open with Lode* and *Verify archive* on `.lode` files, and
+  *Extract here*, *Extract to…*, *Open with Lode* and *Convert to .lode* on zip, 7z, rar, tar and
+  other archives. It works in Dolphin and on the desktop.
   These quick actions run in a small progress window. *Extract here* is smart: an archive with a single
   folder is extracted as that folder, anything else goes into a new folder named after the archive.
 * **Private by design.** With a password, file names, folders, sizes and dates are encrypted
@@ -189,6 +197,14 @@ compressor can shrink them much: on such data zstd and xz save about 1 %. Lode n
 stores the data as it is (only spending effort where it pays off), and adds the recovery data
 you chose. The archive is then about the original size plus that recovery data (3 % by default).
 Lode's result window tells you when this is the case.
+
+### Lode and Ark
+
+Lode can be your archive manager: choose it in *System Settings › Default Applications ›
+Archive manager*, and archives open in Lode when double-clicked. The *Compress* submenu in the
+right-click menu belongs to Ark (it is part of the Ark package) and stays as long as Ark is
+installed. Lode adds its own *Lode* submenu next to it. To hide Ark's entries, uncheck them in
+*Dolphin › Configure › Context Menu*, or uninstall Ark.
 
 ### Troubleshooting
 
@@ -337,7 +353,7 @@ Found a security issue? Please see [SECURITY.md](SECURITY.md).
 
 ## Status and versioning
 
-Lode is at **0.2.2**. Version 0.2 added the desktop app. The on-disk format is **version 1** and
+Lode is at **0.3.0**. Version 0.2 added the desktop app; 0.3 opens other archive formats. The on-disk format is **version 1** and
 fully documented. Format changes before 1.0 will remain readable by newer releases or come
 with a migration path. See [CHANGELOG.md](CHANGELOG.md).
 
@@ -345,7 +361,7 @@ with a migration path. See [CHANGELOG.md](CHANGELOG.md).
 
 * **Lossless JPEG recompression** (DCT-domain re-encoding, ~20 % smaller, bit-exact)
 * **Deflate recompression** for PNG/zip/gzip/PDF streams (*precomp*-style)
-* Import/export of tar, zip and 7z; read-only RAR via `unrar`
+* Create zip and tar archives (reading them works since 0.3)
 * Nautilus (GNOME Files) right-click integration
 * Desktop app: create encrypted archives for public-key recipients, mount from the browser
 * Prune old generations and compact archives

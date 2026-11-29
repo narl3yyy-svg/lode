@@ -4,6 +4,26 @@ All notable changes to Lode are documented here. The project follows
 [Semantic Versioning](https://semver.org/). The on-disk format has its own version
 number, documented in [docs/FORMAT.md](docs/FORMAT.md).
 
+## [0.3.0] - 2026-11-28
+
+### Added
+- **Open other archive formats**: zip, 7z, rar, tar (.gz, .xz, .zst, .bz2, .lz4, …), single
+  compressed files, ISO, cpio, cab, deb, rpm, lha, xar and more, through the system's
+  libarchive (loaded at run time; no build dependency). Works in the desktop app (browse,
+  search, extract all or a selection, Test, preview) and in `lode list` / `lode extract`.
+  Password-protected zips are supported.
+- **Convert to .lode** for other formats (app button and right-click), verified after writing;
+  a password-protected original produces a password-protected `.lode`.
+- Extraction of other formats uses the same safe writer as `.lode` archives: absolute paths
+  are made relative, `..` entries and writes through symlinks are skipped with a warning.
+- Right-click menu for other archive formats (Extract here, Extract to…, Open with Lode,
+  Convert to .lode), and Lode registers those formats so it can be the system archive manager.
+- `install.sh` checks for libarchive.
+
+### Fixed
+- The right-click menu did not appear for files on the Plasma desktop (only in Dolphin):
+  desktop icons use `desktop:/` addresses, which the menu now accepts.
+
 ## [0.2.2] - 2026-11-28
 
 ### Changed
@@ -101,6 +121,7 @@ First public release. Archive format version 1.
 - **FUSE mount** (`lode mount`), `lode cat`, streaming to stdout, `lode protect`,
   `lode keygen`, `lode info` with archive root hash.
 
+[0.3.0]: https://github.com/narl3yyy-svg/lode/releases/tag/v0.3.0
 [0.2.2]: https://github.com/narl3yyy-svg/lode/releases/tag/v0.2.2
 [0.2.1]: https://github.com/narl3yyy-svg/lode/releases/tag/v0.2.1
 [0.2.0]: https://github.com/narl3yyy-svg/lode/releases/tag/v0.2.0

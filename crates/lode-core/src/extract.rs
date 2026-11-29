@@ -133,10 +133,10 @@ impl Prefetch {
     }
 }
 
-struct Ctx<'a> {
+struct Ctx {
     root: OwnedFd,
     dirs: HashMap<Vec<u8>, OwnedFd>,
-    opts: &'a ExtractOptions,
+    opts: ExtractOptions,
     owner: bool,
     names: NameCache,
     report: ExtractReport,
@@ -147,7 +147,7 @@ struct Ctx<'a> {
 
 const O_FILE: libc::c_int = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW;
 
-impl Ctx<'_> {
+impl Ctx {
     /// Open (creating as needed) the directory holding `comps[..n]`.
     fn parent(&mut self, comps: &[&[u8]]) -> Result<BorrowedFd<'_>> {
         let key = comps.join(&b'/');
@@ -458,7 +458,7 @@ pub fn extract(
     let mut ctx = Ctx {
         root,
         dirs: HashMap::new(),
-        opts,
+        opts: opts.clone(),
         owner: opts.same_owner.unwrap_or_else(sys::is_root),
         names: NameCache::default(),
         report: ExtractReport::default(),
@@ -540,6 +540,109 @@ pub fn extract(
     }
     ctx.report.damaged = ctx.damaged;
     Ok(ctx.report)
+}
+
+/// Write files into a destination with the same protections as [`extract`]
+/// (no `..`, absolute paths or NUL bytes, never following symlinks, explicit
+/// overwrite policy). Used for archives in other formats.
+pub struct SafeWriter {
+    ctx: Ctx,
+    dirs: Vec<Entry>,
+}
+
+fn simple_entry(path: &[u8], kind: Kind, mode: u32, mtime: i64) -> Entry {
+    let t = crate::catalog::Timestamp { sec: mtime, nsec: 0 };
+    Entry { path: path.to_vec(), kind: Some(kind), mode, mtime: t, atime: t, ..Default::default() }
+}
+
+impl SafeWriter {
+    pub fn new(dest: &Path, overwrite: Overwrite) -> Result<Self> {
+        std::fs::create_dir_all(dest).at(dest)?;
+        let root = sys::open_dir(dest).at(dest)?;
+        let opts = ExtractOptions { overwrite, same_owner: Some(false), xattrs: false, ..Default::default() };
+        Ok(Self {
+            ctx: Ctx {
+                root,
+                dirs: HashMap::new(),
+                opts,
+                owner: false,
+                names: NameCache::default(),
+                report: ExtractReport::default(),
+                xattr_warned: false,
+                damaged: 0,
+                damaged_paths: Default::default(),
+            },
+            dirs: Vec::new(),
+        })
+    }
+
+    /// Create a directory; its permissions and time are applied in [`finish`](Self::finish).
+    pub fn dir(&mut self, path: &[u8], mode: u32, mtime: i64) -> Result<()> {
+        let e = simple_entry(path, Kind::Dir, mode & 0o777, mtime);
+        self.ctx.make_dir(&e)?;
+        self.dirs.push(e);
+        Ok(())
+    }
+
+    /// Create a regular file for writing. `None` means it already existed and
+    /// the policy is to skip it.
+    pub fn file(&mut self, path: &[u8]) -> Result<Option<File>> {
+        let comps = safe_components(path)?;
+        let (name, dirs) = comps.split_last().expect("non-empty");
+        if !self.ctx.make_room(dirs, name, path, false)? {
+            return Ok(None);
+        }
+        let parent = self.ctx.parent(dirs)?;
+        let fd = sys::openat(parent, name, O_FILE, 0o600).at(String::from_utf8_lossy(path).into_owned())?;
+        Ok(Some(File::from(fd)))
+    }
+
+    /// Apply permissions and modification time to a file written with [`file`](Self::file).
+    pub fn finish_file(&mut self, f: &File, path: &[u8], mode: u32, mtime: i64, size: u64) {
+        let mode = if mode & 0o777 == 0 { 0o644 } else { mode & 0o777 };
+        let e = simple_entry(path, Kind::File, mode, mtime);
+        self.ctx.apply_fd_meta(f.as_fd(), &e);
+        self.ctx.report.files += 1;
+        self.ctx.report.bytes += size;
+    }
+
+    pub fn symlink(&mut self, path: &[u8], target: &[u8], mtime: i64) -> Result<()> {
+        let mut e = simple_entry(path, Kind::Symlink, 0o777, mtime);
+        e.link_target = target.to_vec();
+        self.ctx.make_symlink(&e)
+    }
+
+    /// Hard link `path` to an already extracted `target` (both archive paths).
+    pub fn hardlink(&mut self, path: &[u8], target: &[u8]) -> Result<()> {
+        let comps = safe_components(path)?;
+        let (name, dirs) = comps.split_last().expect("non-empty");
+        if !self.ctx.make_room(dirs, name, path, false)? {
+            return Ok(());
+        }
+        let tcomps = safe_components(target)?;
+        let (tname, tdirs) = tcomps.split_last().expect("non-empty");
+        let tparent = self.ctx.parent(tdirs)?.try_clone_to_owned()?;
+        let parent = self.ctx.parent(dirs)?;
+        sys::linkat(tparent.as_fd(), tname, parent, name).at(String::from_utf8_lossy(path).into_owned())?;
+        self.ctx.report.links += 1;
+        Ok(())
+    }
+
+    pub fn warn(&mut self, msg: String) {
+        self.ctx.warn(msg);
+    }
+
+    /// Apply directory metadata (deepest first) and return the report.
+    pub fn finish(mut self) -> ExtractReport {
+        let mut dirs = std::mem::take(&mut self.dirs);
+        dirs.sort_by_key(|e| std::cmp::Reverse(e.path.iter().filter(|&&b| b == b'/').count()));
+        for e in &dirs {
+            if let Err(err) = self.ctx.finish_dir(e) {
+                self.ctx.warn(format!("{}: {err}", e.path_lossy()));
+            }
+        }
+        self.ctx.report
+    }
 }
 
 /// Stream one file's contents to a writer.

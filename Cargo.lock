@@ -2324,7 +2324,7 @@ dependencies = [
 
 [[package]]
 name = "lode-cli"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2338,13 +2338,14 @@ dependencies = [
 
 [[package]]
 name = "lode-core"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "argon2",
  "blake3",
  "chacha20poly1305",
  "getrandom 0.2.17",
  "libc",
+ "libloading",
  "proptest",
  "rayon",
  "reed-solomon-simd",
@@ -2358,7 +2359,7 @@ dependencies = [
 
 [[package]]
 name = "lode-gui"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "eframe",
  "egui",
@@ -2367,6 +2368,7 @@ dependencies = [
  "lode-core",
  "resvg 0.50.0",
  "serde",
+ "tempfile",
  "toml",
  "winit",
  "zeroize",

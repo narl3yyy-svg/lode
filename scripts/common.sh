@@ -100,7 +100,8 @@ rust_version_ok() {
   (( major > 1 || (major == 1 && minor >= MIN_RUST_MINOR) ))
 }
 
-pkg_installed() { dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q "install ok installed"; }
+# Output is captured first: `cmd | grep -q` can fail with SIGPIPE under pipefail.
+pkg_installed() { grep -q "install ok installed" <<<"$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null)"; }
 
 apt_install() {
   command -v apt-get >/dev/null 2>&1 || fail "Please install these packages with your package manager: $*"

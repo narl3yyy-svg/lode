@@ -12,13 +12,23 @@ use lode::crypto::Credential;
 use lode::extract::{ExtractOptions, ExtractReport, Overwrite};
 use lode::reader::Archive;
 use lode::writer::{Output, Progress, Summary, WriteOptions};
+use zeroize::Zeroizing;
 
-/// A successfully opened archive.
+/// An archive in another format (zip, 7z, tar, ...), read with libarchive.
+pub struct ForeignInfo {
+    pub format: String,
+    pub encrypted: bool,
+    pub passphrase: Option<Zeroizing<Vec<u8>>>,
+}
+
+/// A successfully opened archive: a `.lode` archive or another format.
 pub struct Opened {
     pub path: PathBuf,
-    pub archive: Arc<Archive>,
+    pub archive: Option<Arc<Archive>>,
+    pub foreign: Option<ForeignInfo>,
     pub view: Vec<Entry>,
     pub generation: Option<u64>,
+    pub file_len: u64,
 }
 
 pub enum Outcome {
@@ -40,6 +50,8 @@ pub enum Outcome {
         ok: bool,
     },
     Opened(Box<Opened>),
+    /// The archive (another format) needs a password to be read.
+    NeedPassword(PathBuf),
     /// Extraction stopped because a file exists; the user may retry.
     Exists {
         message: String,
@@ -158,7 +170,14 @@ pub fn open(ctx: &egui::Context, path: PathBuf, creds: Vec<Credential>) -> Job {
     let title = format!("Opening {}", file_name(&path));
     Job::spawn(ctx, title, Basis::Indeterminate, move |_, _| match Archive::open(&path, &creds) {
         Ok(a) => match a.view(None) {
-            Ok(view) => Outcome::Opened(Box::new(Opened { path, archive: Arc::new(a), view, generation: None })),
+            Ok(view) => Outcome::Opened(Box::new(Opened {
+                path,
+                file_len: a.file_len(),
+                archive: Some(Arc::new(a)),
+                foreign: None,
+                view,
+                generation: None,
+            })),
             Err(e) => err_outcome(e),
         },
         Err(e) => err_outcome(e),
@@ -244,6 +263,208 @@ pub fn repair(ctx: &egui::Context, path: PathBuf) -> Job {
             },
             Err(e) => err_outcome(e),
         }
+    })
+}
+
+fn foreign_view(entries: Vec<lode::foreign::ForeignEntry>) -> Vec<Entry> {
+    use lode::catalog::{Kind, Timestamp};
+    use lode::foreign::ForeignKind;
+    entries
+        .into_iter()
+        .map(|f| {
+            let t = Timestamp { sec: f.mtime, nsec: 0 };
+            Entry {
+                path: f.path,
+                kind: Some(match f.kind {
+                    ForeignKind::Dir => Kind::Dir,
+                    ForeignKind::Symlink => Kind::Symlink,
+                    ForeignKind::Hardlink => Kind::Hardlink,
+                    _ => Kind::File,
+                }),
+                size: if f.kind == ForeignKind::File { f.size } else { 0 },
+                mode: f.mode & 0o7777,
+                mtime: t,
+                atime: t,
+                link_target: f.link_target,
+                ..Default::default()
+            }
+        })
+        .collect()
+}
+
+fn foreign_err(e: lode::Error) -> Outcome {
+    match e {
+        lode::Error::KeyRequired => Outcome::WrongPassword,
+        lode::Error::NotAnArchive => Outcome::Failed("This file is not an archive Lode can open.".into()),
+        lode::Error::Cancelled => Outcome::Cancelled,
+        e => Outcome::Failed(e.to_string()),
+    }
+}
+
+/// Open an archive in another format.
+pub fn open_foreign(ctx: &egui::Context, path: PathBuf, pw: Option<Zeroizing<Vec<u8>>>) -> Job {
+    let title = format!("Opening {}", file_name(&path));
+    Job::spawn(ctx, title, Basis::Indeterminate, move |_, _| {
+        let listing = match lode::foreign::list(&path, pw.as_ref().map(|p| p.as_slice())) {
+            Ok(l) => l,
+            Err(lode::Error::KeyRequired) if pw.is_none() => return Outcome::NeedPassword(path),
+            Err(e) => return foreign_err(e),
+        };
+        if listing.encrypted {
+            match &pw {
+                None => return Outcome::NeedPassword(path),
+                Some(p) => match lode::foreign::check_passphrase(&path, p) {
+                    Ok(true) => {}
+                    Ok(false) => return Outcome::WrongPassword,
+                    Err(e) => return foreign_err(e),
+                },
+            }
+        }
+        let file_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let format = pretty_format(&listing.format);
+        Outcome::Opened(Box::new(Opened {
+            path,
+            archive: None,
+            foreign: Some(ForeignInfo { format, encrypted: listing.encrypted, passphrase: pw }),
+            view: foreign_view(listing.entries),
+            generation: None,
+            file_len,
+        }))
+    })
+}
+
+fn pretty_format(raw: &str) -> String {
+    let l = raw.to_lowercase();
+    let name = if l.contains("zip") {
+        "ZIP"
+    } else if l.contains("7-zip") || l.contains("7zip") {
+        "7-Zip"
+    } else if l.contains("rar") {
+        "RAR"
+    } else if l.contains("tar") || l.contains("ustar") || l.contains("gnu") || l.contains("pax") {
+        "TAR"
+    } else if l.contains("iso") {
+        "ISO image"
+    } else if l.contains("cpio") {
+        "CPIO"
+    } else if l.contains("cab") {
+        "CAB"
+    } else if l.contains("lha") || l.contains("lzh") {
+        "LHA"
+    } else if l.contains("ar") {
+        "AR"
+    } else if l.contains("raw") {
+        "Compressed file"
+    } else {
+        raw
+    };
+    name.to_string()
+}
+
+/// Extract (all, or only `select`) from an archive in another format.
+pub fn extract_foreign(
+    ctx: &egui::Context,
+    path: PathBuf,
+    pw: Option<Zeroizing<Vec<u8>>>,
+    select: Option<std::collections::HashSet<Vec<u8>>>,
+    total: u64,
+    dest: PathBuf,
+    overwrite: Overwrite,
+) -> Job {
+    let title = format!("Extracting to {}", dest.display());
+    Job::spawn(ctx, title, Basis::Written, move |progress, cancel| {
+        progress.total_bytes.store(total, Ordering::Relaxed);
+        let sel = |p: &[u8]| select.as_ref().is_none_or(|s| s.contains(p));
+        let o = lode::foreign::ForeignExtract {
+            passphrase: pw.as_ref().map(|p| p.as_slice()),
+            overwrite,
+            select: Some(&sel),
+            progress: Some(&progress.bytes_written),
+            cancel: Some(&cancel),
+        };
+        match lode::foreign::extract(&path, &dest, &o) {
+            Ok(report) => Outcome::Extracted { dest, report },
+            Err(lode::Error::AlreadyExists(p)) => {
+                Outcome::Exists { message: format!("{} already exists", p.display()) }
+            }
+            Err(e) => foreign_err(e),
+        }
+    })
+}
+
+/// Read every file of an archive in another format so its checksums are tested.
+pub fn test_foreign(ctx: &egui::Context, path: PathBuf, pw: Option<Zeroizing<Vec<u8>>>, total: u64) -> Job {
+    let title = format!("Testing {}", file_name(&path));
+    Job::spawn(ctx, title, Basis::Read, move |progress, _| {
+        progress.total_bytes.store(total, Ordering::Relaxed);
+        match lode::foreign::test(&path, pw.as_ref().map(|p| p.as_slice()), Some(&progress.bytes_read)) {
+            Ok(bytes) => Outcome::Verified { problems: Vec::new(), physical_note: None, bytes },
+            Err(lode::Error::Corrupt(msg)) => Outcome::Verified { problems: vec![msg], physical_note: None, bytes: 0 },
+            Err(e) => foreign_err(e),
+        }
+    })
+}
+
+/// Convert an archive in another format to `.lode`, next to the original.
+/// Files are extracted to a private staging folder, archived, verified, and
+/// the staging folder is removed again. A password-protected original gives
+/// a password-protected `.lode` with the same password.
+pub fn convert(ctx: &egui::Context, path: PathBuf, pw: Option<Zeroizing<Vec<u8>>>, recovery_ppm: u32) -> Job {
+    let title = format!("Converting {} to .lode", file_name(&path));
+    Job::spawn(ctx, title, Basis::Indeterminate, move |_, cancel| {
+        let dir = path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+        let stem = file_name(&path);
+        let stem = stem
+            .trim_end_matches(".gz")
+            .trim_end_matches(".xz")
+            .trim_end_matches(".bz2")
+            .trim_end_matches(".zst")
+            .to_string();
+        let stem = match stem.rsplit_once('.') {
+            Some((s, _)) if !s.is_empty() => s.to_string(),
+            _ => stem,
+        };
+        let output = free_path(&dir, &stem, ".lode");
+        let staging = match tempfile::Builder::new().prefix(".lode-convert-").tempdir_in(&dir) {
+            Ok(t) => t,
+            Err(e) => return Outcome::Failed(format!("Cannot write in {}: {e}", dir.display())),
+        };
+        let o = lode::foreign::ForeignExtract {
+            passphrase: pw.as_ref().map(|p| p.as_slice()),
+            cancel: Some(&cancel),
+            ..Default::default()
+        };
+        if let Err(e) = lode::foreign::extract(&path, staging.path(), &o) {
+            return foreign_err(e);
+        }
+        let inputs: Vec<PathBuf> = match std::fs::read_dir(staging.path()) {
+            Ok(rd) => rd.flatten().map(|e| e.path()).collect(),
+            Err(e) => return Outcome::Failed(e.to_string()),
+        };
+        if inputs.is_empty() {
+            return Outcome::Failed("The archive is empty.".into());
+        }
+        let mut opts = WriteOptions {
+            codec: crate::config::Config::codec(),
+            recovery_ppm,
+            cancel: Some(cancel),
+            ..Default::default()
+        };
+        if let Some(p) = &pw {
+            opts.passwords.push(p.clone());
+        }
+        let summary =
+            match lode::writer::create(Output::Path { path: output.clone(), overwrite: false }, None, &inputs, &opts) {
+                Ok(s) => s,
+                Err(e) => return err_outcome(e),
+            };
+        let creds: Vec<Credential> = opts.passwords.iter().map(|p| Credential::Password(p.clone())).collect();
+        match Archive::open(&output, &creds).and_then(|a| lode::verify::verify(&a, None)) {
+            Ok(rep) if rep.ok() => Outcome::Created { path: output, summary },
+            Ok(rep) => Outcome::Failed(format!("The new archive failed its check: {}", rep.problems.join("; "))),
+            Err(e) => Outcome::Failed(format!("The new archive could not be read back: {e}")),
+        }
+        // `staging` is removed when it goes out of scope.
     })
 }
 

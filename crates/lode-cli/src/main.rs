@@ -49,10 +49,10 @@ enum Cmd {
     /// Create a new archive.
     #[command(visible_alias = "c")]
     Create(CreateArgs),
-    /// Extract files from an archive.
+    /// Extract files from an archive (.lode, or zip, 7z, rar, tar.*, iso, ... via libarchive).
     #[command(visible_alias = "x")]
     Extract(ExtractArgs),
-    /// List archive contents.
+    /// List archive contents (.lode or other formats).
     #[command(visible_aliases = ["l", "ls"])]
     List(ListArgs),
     /// Add files to an archive as a new generation (with deduplication).
@@ -521,7 +521,106 @@ fn cmd_append(a: AppendArgs, quiet: bool, cancel: Arc<AtomicBool>) -> Result<()>
     Ok(())
 }
 
+/// True if `path` is not a Lode archive but libarchive can read it.
+fn is_foreign(path: &Path) -> bool {
+    matches!(lode::reader::probe(path), Err(lode::Error::NotAnArchive)) && lode::foreign::available()
+}
+
+fn matches_patterns(path: &[u8], patterns: &[String]) -> bool {
+    patterns.is_empty()
+        || patterns.iter().any(|p| {
+            let prefix = p.trim_end_matches('/').as_bytes();
+            path == prefix
+                || (path.starts_with(prefix) && path.get(prefix.len()) == Some(&b'/'))
+                || Glob::new(p).matches(path)
+        })
+}
+
+/// Run `f` with no password first, then ask for one if the archive needs it.
+fn with_foreign_password<T>(keys: &KeyArgs, f: impl Fn(Option<&[u8]>) -> lode::Result<T>) -> Result<T> {
+    let pw = match &keys.password_file {
+        Some(file) => Some(read_password_file(file)?),
+        None => None,
+    };
+    match f(pw.as_ref().map(|p| p.as_slice())) {
+        Err(lode::Error::KeyRequired) if pw.is_none() => {
+            let pw = prompt_password("Password: ")?;
+            Ok(f(Some(&pw))?)
+        }
+        r => Ok(r?),
+    }
+}
+
+fn cmd_extract_foreign(a: ExtractArgs, quiet: bool, cancel: Arc<AtomicBool>) -> Result<()> {
+    let overwrite = if a.overwrite {
+        Overwrite::Replace
+    } else if a.skip_existing {
+        Overwrite::Skip
+    } else {
+        Overwrite::Never
+    };
+    let select = |p: &[u8]| matches_patterns(p, &a.patterns);
+    let r = with_foreign_password(&a.keys, |pw| {
+        let o = lode::foreign::ForeignExtract {
+            passphrase: pw,
+            overwrite,
+            select: Some(&select),
+            progress: None,
+            cancel: Some(&cancel),
+        };
+        lode::foreign::extract(&a.archive, &a.dest, &o)
+    })?;
+    for w in &r.warnings {
+        eprintln!("warning: {w}");
+    }
+    if !quiet {
+        eprintln!("Extracted {} files, {} dirs, {} links ({})", r.files, r.dirs, r.links, human(r.bytes));
+    }
+    Ok(())
+}
+
+fn cmd_list_foreign(a: ListArgs) -> Result<()> {
+    let l = with_foreign_password(&a.keys, |pw| lode::foreign::list(&a.archive, pw))?;
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+    let mut entries: Vec<_> = l.entries.iter().filter(|e| matches_patterns(&e.path, &a.patterns)).collect();
+    entries.sort_by(|x, y| x.path.cmp(&y.path));
+    for e in entries {
+        let kind = match e.kind {
+            lode::foreign::ForeignKind::Dir => Kind::Dir,
+            lode::foreign::ForeignKind::Symlink => Kind::Symlink,
+            lode::foreign::ForeignKind::Hardlink => Kind::Hardlink,
+            _ => Kind::File,
+        };
+        let mut line = String::new();
+        if a.long {
+            line.push_str(&format!(
+                "{} {:>12} {} ",
+                ui::mode_string(kind, e.mode & 0o7777),
+                e.size,
+                ui::local_time(e.mtime)
+            ));
+        }
+        line.push_str(&ui::escape(&e.path));
+        if kind == Kind::Dir {
+            line.push('/');
+        }
+        if a.long && kind == Kind::Symlink {
+            line.push_str(" -> ");
+            line.push_str(&ui::escape(&e.link_target));
+        }
+        if writeln!(out, "{line}").is_err() {
+            return Ok(()); // closed pipe
+        }
+    }
+    let _ = out.flush();
+    Ok(())
+}
+
 fn cmd_extract(a: ExtractArgs, quiet: bool, cancel: Arc<AtomicBool>) -> Result<()> {
+    if is_foreign(&a.archive) {
+        return cmd_extract_foreign(a, quiet, cancel);
+    }
     let archive = Arc::new(open(&a.archive, &a.keys)?);
     let all = archive.view(a.generation)?;
     let selected: Vec<Entry> = select(&all, &a.patterns).into_iter().cloned().collect();
@@ -578,6 +677,9 @@ fn cmd_extract(a: ExtractArgs, quiet: bool, cancel: Arc<AtomicBool>) -> Result<(
 }
 
 fn cmd_list(a: ListArgs) -> Result<()> {
+    if is_foreign(&a.archive) {
+        return cmd_list_foreign(a);
+    }
     let archive = open(&a.archive, &a.keys)?;
     let all = archive.view(a.generation)?;
     let mut sel = select(&all, &a.patterns);

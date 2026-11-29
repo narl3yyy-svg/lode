@@ -25,7 +25,7 @@ done
 
 banner "uninstaller"
 
-is_lode_binary() { [[ -x "$1" ]] && "$1" --version 2>/dev/null | grep -q '^lode'; }
+is_lode_binary() { [[ -x "$1" ]] && grep -q '^lode' <<<"$("$1" --version 2>/dev/null)"; }
 
 # ── What is there ─────────────────────────────────────────────────────────
 binaries=()
@@ -39,6 +39,7 @@ integration=(
   "$DATA_HOME/mime/packages/lode.xml"
   "$DATA_HOME/kio/servicemenus/lode-compress.desktop"
   "$DATA_HOME/kio/servicemenus/lode-archive.desktop"
+  "$DATA_HOME/kio/servicemenus/lode-other-archives.desktop"
 )
 present_integration=()
 for f in "${integration[@]}"; do

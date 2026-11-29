@@ -1,6 +1,7 @@
 //! The Lode desktop application.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,10 +25,16 @@ use crate::wizard::Wizard;
 pub enum Launch {
     Normal,
     Open(PathBuf),
-    Compress { files: Vec<PathBuf>, quick: bool, encrypt: bool },
+    Compress {
+        files: Vec<PathBuf>,
+        quick: bool,
+        encrypt: bool,
+    },
     ExtractHere(Vec<PathBuf>),
     ExtractTo(Vec<PathBuf>),
     Verify(PathBuf),
+    /// Convert archives in other formats to `.lode`.
+    Convert(Vec<PathBuf>),
 }
 
 impl Launch {
@@ -35,7 +42,11 @@ impl Launch {
     pub fn compact(&self) -> bool {
         matches!(
             self,
-            Launch::Compress { quick: true, .. } | Launch::ExtractHere(_) | Launch::ExtractTo(_) | Launch::Verify(_)
+            Launch::Compress { quick: true, .. }
+                | Launch::ExtractHere(_)
+                | Launch::ExtractTo(_)
+                | Launch::Verify(_)
+                | Launch::Convert(_)
         )
     }
 }
@@ -61,6 +72,8 @@ enum Purpose {
     ExtractHere,
     ExtractTo(PathBuf),
     Verify,
+    /// Convert an archive in another format to `.lode`.
+    Convert,
 }
 
 /// Re-run an extraction with a chosen overwrite policy.
@@ -69,8 +82,19 @@ type RetryFn = Box<dyn Fn(&mut LodeApp, &egui::Context, Overwrite)>;
 type Action = Box<dyn FnOnce(&mut LodeApp, &egui::Context)>;
 
 enum Prompt {
-    Password { path: PathBuf, purpose: Purpose, input: Zeroizing<String>, error: Option<String>, pubkey_only: bool },
-    Exists { message: String, retry: RetryFn },
+    Password {
+        path: PathBuf,
+        purpose: Purpose,
+        input: Zeroizing<String>,
+        error: Option<String>,
+        pubkey_only: bool,
+        /// An archive in another format (zip, 7z, ...): password only.
+        foreign: bool,
+    },
+    Exists {
+        message: String,
+        retry: RetryFn,
+    },
 }
 
 enum Picked {
@@ -186,7 +210,6 @@ fn expand_tilde(s: &str) -> PathBuf {
 
 /// Percent-encode a path into a `file://` URI.
 fn file_uri(p: &Path) -> String {
-    use std::os::unix::ffi::OsStrExt;
     let mut s = String::from("file://");
     for &b in p.as_os_str().as_bytes() {
         if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) {
@@ -324,6 +347,11 @@ impl LodeApp {
                 app.queue = files.into_iter().map(|f| Task::Open(f, Purpose::Browse)).collect();
             }
             Launch::Verify(p) => app.queue.push_back(Task::Open(p, Purpose::Verify)),
+            Launch::Convert(files) => {
+                for f in files {
+                    app.queue.push_back(Task::Open(f, Purpose::Convert));
+                }
+            }
         }
         app
     }
@@ -381,11 +409,17 @@ impl LodeApp {
                     input: Zeroizing::new(String::new()),
                     error: None,
                     pubkey_only,
+                    foreign: false,
                 });
             }
             Ok(_) => {
                 self.pending = Some(purpose);
                 self.job = Some(jobs::open(ctx, path, Vec::new()));
+            }
+            Err(lode::Error::NotAnArchive) if lode::foreign::available() => {
+                // zip, 7z, rar, tar.*, iso, ...: read with libarchive.
+                self.pending = Some(purpose);
+                self.job = Some(jobs::open_foreign(ctx, path, None));
             }
             Err(e) => self.fail(format!("Cannot open {}: {e}", path.display())),
         }
@@ -437,7 +471,33 @@ impl LodeApp {
     fn extract_entries(&mut self, ctx: &egui::Context, dest: PathBuf, entries: Vec<Entry>, overwrite: Overwrite) {
         let Some(o) = &self.opened else { return };
         self.pending_extract = Some((dest.clone(), entries.clone()));
-        self.job = Some(jobs::extract(ctx, Arc::clone(&o.archive), entries, o.view.clone(), dest, overwrite));
+        if let Some(f) = &o.foreign {
+            let total = entries.iter().map(|e| e.size).sum();
+            let select = (entries.len() != o.view.len())
+                .then(|| entries.iter().map(|e| e.path.clone()).collect::<std::collections::HashSet<_>>());
+            self.job =
+                Some(jobs::extract_foreign(ctx, o.path.clone(), f.passphrase.clone(), select, total, dest, overwrite));
+        } else if let Some(a) = &o.archive {
+            self.job = Some(jobs::extract(ctx, Arc::clone(a), entries, o.view.clone(), dest, overwrite));
+        }
+    }
+
+    /// Verify a `.lode` archive, or test the checksums of another format.
+    fn check_opened(&mut self, ctx: &egui::Context) {
+        let Some(o) = &self.opened else { return };
+        if let Some(f) = &o.foreign {
+            let total = o.view.iter().map(|e| e.size).sum();
+            self.job = Some(jobs::test_foreign(ctx, o.path.clone(), f.passphrase.clone(), total));
+        } else if let Some(a) = &o.archive {
+            self.job = Some(jobs::verify(ctx, Arc::clone(a)));
+        }
+    }
+
+    fn convert_opened(&mut self, ctx: &egui::Context) {
+        let Some(o) = &self.opened else { return };
+        if let Some(f) = &o.foreign {
+            self.job = Some(jobs::convert(ctx, o.path.clone(), f.passphrase.clone(), self.cfg.recovery_ppm()));
+        }
     }
 
     fn selected_entries(&self) -> Vec<Entry> {
@@ -542,9 +602,16 @@ impl LodeApp {
                         self.extract_entries(ctx, dest, all, Overwrite::Never);
                     }
                     Purpose::Verify => {
-                        let a = Arc::clone(&o.archive);
                         self.opened = Some(*o);
-                        self.job = Some(jobs::verify(ctx, a));
+                        self.check_opened(ctx);
+                    }
+                    Purpose::Convert if o.foreign.is_some() => {
+                        self.opened = Some(*o);
+                        self.convert_opened(ctx);
+                    }
+                    Purpose::Convert => {
+                        self.fail(format!("{} is already a Lode archive.", o.path.display()));
+                        return;
                     }
                 }
             }
@@ -616,6 +683,18 @@ impl LodeApp {
                     retry: Box::new(move |app, ctx, ow| app.extract_entries(ctx, dest.clone(), entries.clone(), ow)),
                 });
                 return; // keep the prompt open
+            }
+            Outcome::NeedPassword(path) => {
+                let purpose = self.pending.take().unwrap_or(Purpose::Browse);
+                self.prompt = Some(Prompt::Password {
+                    path,
+                    purpose,
+                    input: Zeroizing::new(String::new()),
+                    error: None,
+                    pubkey_only: false,
+                    foreign: true,
+                });
+                return;
             }
             Outcome::WrongPassword => {
                 if let Some(Prompt::Password { error, input, .. }) = &mut self.prompt {
@@ -1160,24 +1239,42 @@ impl LodeApp {
         }
 
         // Header
-        let (name, path, encrypted, recovery, protected, stats, gens, gen_sel, total, count) = {
+        let (name, path, encrypted, recovery, protected, unique, gens, gen_sel, total, count, foreign) = {
             let o = self.opened.as_ref().unwrap();
-            let a = &o.archive;
-            let t = a.trailer();
+            let total = o.view.iter().filter(|e| e.kind() == Kind::File).map(|e| e.size).sum::<u64>();
+            let foreign = o.foreign.as_ref().map(|f| (f.format.clone(), f.encrypted));
+            let (encrypted, recovery, protected, unique, gens) = match &o.archive {
+                Some(a) => {
+                    let t = a.trailer();
+                    (
+                        a.header().encrypted(),
+                        t.recovery_len,
+                        t.protected_len,
+                        a.stats().unique_bytes,
+                        a.index()
+                            .generations
+                            .iter()
+                            .map(|g| (g.number, g.label.clone(), g.replace))
+                            .collect::<Vec<_>>(),
+                    )
+                }
+                None => (false, 0, 0, total, Vec::new()),
+            };
             (
                 jobs::file_name(&o.path),
                 o.path.clone(),
-                a.header().encrypted(),
-                t.recovery_len,
-                t.protected_len,
-                a.stats(),
-                a.index().generations.iter().map(|g| (g.number, g.label.clone(), g.replace)).collect::<Vec<_>>(),
+                encrypted,
+                recovery,
+                protected,
+                unique,
+                gens,
                 o.generation,
-                o.view.iter().filter(|e| e.kind() == Kind::File).map(|e| e.size).sum::<u64>(),
+                total,
                 o.view.len(),
+                foreign,
             )
         };
-        let file_len = self.opened.as_ref().map(|o| o.archive.file_len()).unwrap_or(0);
+        let file_len = self.opened.as_ref().map(|o| o.file_len).unwrap_or(0);
         theme::card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.add(
@@ -1201,6 +1298,16 @@ impl LodeApp {
                         ),
                     );
                     ui.horizontal(|ui| {
+                        if let Some((format, enc)) = &foreign {
+                            theme::badge(ui, &format!("{format} archive"), p.muted).on_hover_text(
+                                "An archive in another format, read with libarchive. Convert it to .lode to get \
+                                 recovery data, deduplication and Lode's verification.",
+                            );
+                            if *enc {
+                                theme::badge(ui, "🔑 Password protected", p.gold);
+                            }
+                            return;
+                        }
                         if encrypted {
                             theme::badge(ui, "🔑 Encrypted", p.gold).on_hover_text(
                                 "Contents and file names are encrypted. Without the password nobody can see what is \
@@ -1221,12 +1328,8 @@ impl LodeApp {
                                  `lode protect`.",
                             );
                         }
-                        if total > stats.unique_bytes {
-                            theme::badge(
-                                ui,
-                                &format!("♻ Deduplication saved {}", human(total - stats.unique_bytes)),
-                                p.muted,
-                            );
+                        if total > unique {
+                            theme::badge(ui, &format!("♻ Deduplication saved {}", human(total - unique)), p.muted);
                         }
                     });
                 });
@@ -1267,9 +1370,20 @@ impl LodeApp {
                     move |v| v.into_iter().next().map(|dest| Picked::ExtractInto(dest, entries)),
                 );
             }
-            if theme::secondary(ui, "✔ Verify").clicked() {
-                let a = Arc::clone(&self.opened.as_ref().unwrap().archive);
-                self.job = Some(jobs::verify(&ctx, a));
+            let check = if foreign.is_some() { "✔ Test" } else { "✔ Verify" };
+            if theme::secondary(ui, check).on_hover_text("Read every file and check it against its checksum.").clicked()
+            {
+                self.check_opened(&ctx);
+            }
+            if foreign.is_some()
+                && theme::secondary(ui, "Convert to .lode")
+                    .on_hover_text(
+                        "Create a .lode archive next to this one with the same files, plus recovery data, \
+                         deduplication and verification. The original is kept.",
+                    )
+                    .clicked()
+            {
+                self.convert_opened(&ctx);
             }
             if recovery > 0 && theme::secondary(ui, "🛠 Repair").clicked() {
                 self.job = Some(jobs::repair(&ctx, path.clone()));
@@ -1289,7 +1403,7 @@ impl LodeApp {
                 });
                 if chosen != current {
                     let o = self.opened.as_mut().unwrap();
-                    match o.archive.view(Some(chosen)) {
+                    match o.archive.as_ref().map(|a| a.view(Some(chosen))).unwrap_or_else(|| Ok(o.view.clone())) {
                         Ok(v) => {
                             o.view = v;
                             o.generation = Some(chosen);
@@ -1458,6 +1572,13 @@ impl LodeApp {
             return;
         }
         let cache = preview_root().join(format!("{}-{}", std::process::id(), ts_now() as u64));
+        if o.foreign.is_some() {
+            // Other formats are extracted with their full path.
+            let target = cache.join(std::ffi::OsStr::from_bytes(&e.path));
+            self.open_after_extract = Some(target);
+            self.extract_entries(ctx, cache, vec![e], Overwrite::Never);
+            return;
+        }
         let mut single = e.clone();
         let name = e.path.rsplit(|&b| b == b'/').next().unwrap_or(&e.path).to_vec();
         single.path = name.clone();
@@ -1710,7 +1831,8 @@ impl LodeApp {
         let busy = self.job.is_some();
         match &mut self.prompt {
             None => {}
-            Some(Prompt::Password { path, purpose, input, error, pubkey_only }) => {
+            Some(Prompt::Password { path, purpose, input, error, pubkey_only, foreign }) => {
+                let foreign = *foreign;
                 let key_file = self.key_file.clone();
                 egui::Modal::new(egui::Id::unique("pw")).show(ctx, |ui| {
                     ui.set_width(420.0);
@@ -1738,7 +1860,7 @@ impl LodeApp {
                         submit |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     }
                     ui.horizontal(|ui| {
-                        if theme::secondary(ui, "Use a key file…").clicked() {
+                        if !foreign && theme::secondary(ui, "Use a key file…").clicked() {
                             action = Some(Box::new(|app, _ctx| {
                                 app.open_dialog(DialogKind::OpenFile, "Secret key file", None, |v| {
                                     v.into_iter().next().map(Picked::KeyFile)
@@ -1776,6 +1898,14 @@ impl LodeApp {
                         let (path, purpose) = (path.clone(), purpose.clone());
                         *error = None;
                         action = Some(Box::new(move |app, ctx| {
+                            if foreign {
+                                if pw.is_empty() {
+                                    return;
+                                }
+                                app.pending = Some(purpose);
+                                app.job = Some(jobs::open_foreign(ctx, path, Some(pw)));
+                                return;
+                            }
                             let mut creds = Vec::new();
                             if !pw.is_empty() {
                                 creds.push(Credential::Password(pw));
