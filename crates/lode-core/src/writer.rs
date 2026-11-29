@@ -23,7 +23,7 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use zeroize::Zeroizing;
+use crate::zeroize::Zeroizing;
 
 use crate::catalog::{encode_catalog, ChunkRef, DataInfo, Entry, Generation, Index, Kind, RecordInfo, Segment};
 use crate::chunker::{ChunkParams, Chunker};
@@ -449,9 +449,9 @@ impl Engine {
             return Ok(Some(e));
         }
         let open = |noatime: bool| {
-            let mut flags = libc::O_NOFOLLOW;
+            let mut flags = sys::c::O_NOFOLLOW;
             if noatime {
-                flags |= libc::O_NOATIME;
+                flags |= sys::c::O_NOATIME;
             }
             OpenOptions::new().read(true).custom_flags(flags).open(&item.source)
         };
@@ -834,7 +834,7 @@ pub fn create(
                 Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
                 _ => PathBuf::from("."),
             };
-            let tmp = tempfile::Builder::new().prefix(".lode-partial-").tempfile_in(&dir).at(&dir)?;
+            let tmp = crate::tmp::NamedTempFile::new_in(&dir, ".lode-partial-").at(&dir)?;
             let mut file = tmp.as_file().try_clone()?;
             file.write_all(&header_bytes)?;
             let sink: Box<dyn Write + Send> = Box::new(BufWriter::with_capacity(8 << 20, file.try_clone()?));
@@ -863,9 +863,9 @@ pub fn create(
             let mode = 0o666 & !sys::umask();
             std::fs::set_permissions(tmp.path(), std::os::unix::fs::PermissionsExt::from_mode(mode))?;
             if overwrite {
-                tmp.persist(&path).map_err(|e| Error::path(&path, e.error))?;
+                tmp.persist(&path).map_err(|e| Error::path(&path, e))?;
             } else {
-                tmp.persist_noclobber(&path).map_err(|e| Error::path(&path, e.error))?;
+                tmp.persist_noclobber(&path).map_err(|e| Error::path(&path, e))?;
             }
             summary.data_key = data_key;
             Ok(summary)
@@ -949,15 +949,9 @@ pub fn append(
 }
 
 fn lock_exclusive(f: &File) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
-    // SAFETY: flock on a valid descriptor.
-    let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc < 0 {
-        let e = io::Error::last_os_error();
-        if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
-            return Err(io::Error::other("archive is being modified by another process"));
-        }
-        return Err(e);
+    use std::os::fd::AsFd;
+    if !sys::try_lock_exclusive(f.as_fd())? {
+        return Err(io::Error::other("archive is being modified by another process"));
     }
     Ok(())
 }

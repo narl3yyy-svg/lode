@@ -16,14 +16,12 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::Arc;
 
-use rayon::prelude::*;
 
 use crate::catalog::{Entry, Kind, Segment};
 use crate::error::{Error, IoContext, Result};
@@ -99,7 +97,7 @@ impl Prefetch {
         let (tx, rx) = sync_channel(window);
         std::thread::spawn(move || {
             for w in order.chunks(window) {
-                let res: Vec<_> = w.par_iter().map(|&s| (s, archive.load_block(s).map(Arc::new))).collect();
+                let res: Vec<_> = crate::par::map(w, |&s| (s, archive.load_block(s).map(Arc::new)));
                 for r in res {
                     if tx.send(r).is_err() {
                         return;
@@ -145,7 +143,7 @@ struct Ctx {
     damaged_paths: std::collections::HashSet<Vec<u8>>,
 }
 
-const O_FILE: libc::c_int = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW;
+const O_FILE: i32 = sys::c::O_WRONLY | sys::c::O_CREAT | sys::c::O_EXCL | sys::c::O_NOFOLLOW;
 
 impl Ctx {
     /// Open (creating as needed) the directory holding `comps[..n]`.
@@ -160,16 +158,16 @@ impl Ctx {
                 let base = cur.as_ref().map(|f| f.as_fd()).unwrap_or(self.root.as_fd());
                 let fd = match sys::open_dir_at(base, c) {
                     Ok(fd) => fd,
-                    Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+                    Err(e) if e.raw_os_error() == Some(sys::c::ENOENT) => {
                         match sys::mkdirat(base, c, 0o755) {
                             Ok(()) => {}
-                            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {}
+                            Err(e) if e.raw_os_error() == Some(sys::c::EEXIST) => {}
                             Err(e) => return Err(Error::path(String::from_utf8_lossy(&key).into_owned(), e)),
                         }
                         sys::open_dir_at(base, c)
                             .map_err(|e| Error::path(String::from_utf8_lossy(&key).into_owned(), e))?
                     }
-                    Err(e) if e.raw_os_error() == Some(libc::ELOOP) || e.raw_os_error() == Some(libc::ENOTDIR) => {
+                    Err(e) if e.raw_os_error() == Some(sys::c::ELOOP) || e.raw_os_error() == Some(sys::c::ENOTDIR) => {
                         return Err(Error::UnsafePath(format!(
                             "{}: a path component is a symlink or not a directory",
                             String::from_utf8_lossy(&key)
@@ -196,7 +194,7 @@ impl Ctx {
         let Some(mode) = sys::lstat_mode_at(parent, name).at(String::from_utf8_lossy(display).into_owned())? else {
             return Ok(true);
         };
-        let is_dir = mode & libc::S_IFMT == libc::S_IFDIR;
+        let is_dir = mode & sys::c::S_IFMT == sys::c::S_IFDIR;
         if want_dir && is_dir {
             return Ok(true);
         }
@@ -320,7 +318,7 @@ impl Ctx {
         let parent = self.parent(dirs)?;
         match sys::mkdirat(parent, name, 0o700) {
             Ok(()) => {}
-            Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {}
+            Err(err) if err.raw_os_error() == Some(sys::c::EEXIST) => {}
             Err(err) => return Err(Error::path(e.path_lossy(), err)),
         }
         self.report.dirs += 1;
@@ -362,7 +360,7 @@ impl Ctx {
         if want_xattrs && !e.xattrs.is_empty() {
             let p = sys::proc_path(parent_raw, name);
             for (k, v) in &e.xattrs {
-                let _ = xattr::set(&p, std::ffi::OsStr::from_bytes(k), v);
+                let _ = sys::xattr_set(&p, k, v);
             }
         }
         if let Err(err) = sys::lutimensat(parent, name, (e.atime.sec, e.atime.nsec), (e.mtime.sec, e.mtime.nsec)) {
@@ -382,9 +380,9 @@ impl Ctx {
             return Ok(());
         }
         let ftype = match e.kind() {
-            Kind::CharDevice => libc::S_IFCHR,
-            Kind::BlockDevice => libc::S_IFBLK,
-            _ => libc::S_IFIFO,
+            Kind::CharDevice => sys::c::S_IFCHR,
+            Kind::BlockDevice => sys::c::S_IFBLK,
+            _ => sys::c::S_IFIFO,
         };
         let parent = self.parent(dirs)?;
         if let Err(err) = sys::mknodat(parent, name, ftype | (e.mode & 0o777), e.rdev) {

@@ -18,7 +18,7 @@
 
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{Key, Tag, XChaCha20Poly1305, XNonce};
-use zeroize::{Zeroize, Zeroizing};
+use crate::zeroize::{Zeroize, Zeroizing};
 
 use crate::bytes::{ByteReader, ByteWriter};
 use crate::error::{Error, Result};
@@ -34,7 +34,7 @@ const CTX_X25519: &str = "lode 2026-11 v1 x25519 key wrapping";
 
 /// Fill a buffer with operating-system randomness.
 pub fn random_bytes(buf: &mut [u8]) -> Result<()> {
-    getrandom::getrandom(buf).map_err(|e| Error::Io(std::io::Error::other(format!("no system randomness: {e}"))))
+    crate::sys::random(buf).map_err(|e| Error::Io(std::io::Error::other(format!("no system randomness: {e}"))))
 }
 
 pub fn random_array<const N: usize>() -> Result<[u8; N]> {

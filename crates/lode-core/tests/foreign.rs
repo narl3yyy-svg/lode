@@ -40,7 +40,7 @@ fn roundtrip(name: &str, make: &str) {
         eprintln!("libarchive not available, skipping");
         return;
     }
-    let d = tempfile::tempdir().unwrap();
+    let d = lode::tmp::tempdir().unwrap();
     tree(d.path());
     sh(d.path(), make);
     let arc = d.path().join(name);
@@ -98,7 +98,7 @@ fn not_an_archive() {
     if !foreign::available() {
         return;
     }
-    let d = tempfile::tempdir().unwrap();
+    let d = lode::tmp::tempdir().unwrap();
     let f = d.path().join("plain.txt");
     fs::write(&f, "just some text, not an archive at all\n".repeat(50)).unwrap();
     assert!(foreign::list(&f, None).is_err());
@@ -109,7 +109,7 @@ fn hostile_archives_cannot_escape() {
     if !foreign::available() || !have("python3") {
         return;
     }
-    let d = tempfile::tempdir().unwrap();
+    let d = lode::tmp::tempdir().unwrap();
     let outside = d.path().join("outside");
     fs::create_dir_all(&outside).unwrap();
     // A tar with ../ traversal, an absolute path, and a symlink pointing
@@ -152,7 +152,7 @@ fn encrypted_zip_needs_and_uses_the_password() {
     if !foreign::available() || !have("7z") {
         return;
     }
-    let d = tempfile::tempdir().unwrap();
+    let d = lode::tmp::tempdir().unwrap();
     tree(d.path());
     sh(d.path(), "7z a -tzip -snl -pS3cret a.zip src >/dev/null");
     let arc = d.path().join("a.zip");
@@ -184,7 +184,7 @@ fn single_compressed_files() {
     if !foreign::available() {
         return;
     }
-    let d = tempfile::tempdir().unwrap();
+    let d = lode::tmp::tempdir().unwrap();
     let text = "a single compressed text file\n".repeat(500);
     fs::write(d.path().join("notes.txt"), &text).unwrap();
     sh(d.path(), "gzip -k notes.txt");

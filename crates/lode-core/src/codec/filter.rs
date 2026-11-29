@@ -134,7 +134,6 @@ fn delta_decode(buf: &mut [u8], d: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proptest::prelude::*;
 
     fn all_filters() -> Vec<Filter> {
         let mut v = vec![Filter::None, Filter::X86, Filter::Arm64];
@@ -144,32 +143,49 @@ mod tests {
         v
     }
 
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(512))]
-        #[test]
-        fn filters_roundtrip(data in proptest::collection::vec(any::<u8>(), 0..4096)) {
+    #[test]
+    fn filters_roundtrip() {
+        let mut r = crate::testrand::Rng::new(3);
+        for _ in 0..512 {
+            let data = r.bytes(4096, 256);
             for f in all_filters() {
                 let mut b = data.clone();
                 f.encode(&mut b);
                 f.decode(&mut b);
-                prop_assert_eq!(&b, &data, "filter {:?}", f);
+                assert_eq!(b, data, "filter {f:?}");
             }
         }
+    }
 
-        #[test]
-        fn x86_roundtrip_dense(ops in proptest::collection::vec((0u8..4, any::<u32>()), 0..800)) {
-            // Data made almost entirely of E8/E9 opcodes with operands near the
-            // 00/FF boundaries stresses the position-decision logic.
+    #[test]
+    fn x86_roundtrip_dense() {
+        // Data made almost entirely of E8/E9 opcodes with operands near the
+        // 00/FF boundaries stresses the position-decision logic.
+        let mut r = crate::testrand::Rng::new(4);
+        for case in 0..512 {
+            let n = r.below(800);
             let mut data = Vec::new();
-            for (k, v) in ops {
-                data.push(match k { 0 => 0xE8, 1 => 0xE9, 2 => 0x00, _ => 0xFF });
-                let v = match v % 4 { 0 => v & 0x00FF_FFFF, 1 => v | 0xFF00_0000, _ => v };
+            for i in 0..n {
+                // The first cases start with a run of calls (a past failure).
+                let k = if case < 8 && i < 27 { 0 } else { r.below(4) };
+                let v = r.u32();
+                data.push(match k {
+                    0 => 0xE8,
+                    1 => 0xE9,
+                    2 => 0x00,
+                    _ => 0xFF,
+                });
+                let v = match v % 4 {
+                    0 => v & 0x00FF_FFFF,
+                    1 => v | 0xFF00_0000,
+                    _ => v,
+                };
                 data.extend_from_slice(&v.to_le_bytes()[..(v as usize % 5)]);
             }
             let mut b = data.clone();
             Filter::X86.encode(&mut b);
             Filter::X86.decode(&mut b);
-            prop_assert_eq!(b, data);
+            assert_eq!(b, data);
         }
     }
 

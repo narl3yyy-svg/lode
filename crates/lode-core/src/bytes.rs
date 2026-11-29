@@ -205,25 +205,39 @@ impl<'a> ByteReader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proptest::prelude::*;
 
-    proptest! {
-        #[test]
-        fn varint_roundtrip(v: u64, s: i64) {
+    #[test]
+    fn varint_roundtrip() {
+        let mut rng = crate::testrand::Rng::new(5);
+        let mut values = vec![0, 1, 127, 128, u64::MAX, u64::MAX - 1, 1 << 63];
+        for _ in 0..1000 {
+            let bits = rng.below(65) as u32;
+            values.push(rng.u64().checked_shr(64 - bits).unwrap_or(0));
+        }
+        for v in values {
+            let s = v as i64;
             let mut w = ByteWriter::new();
             w.varint(v);
             w.svarint(s);
+            w.svarint(s.wrapping_neg());
             let mut r = ByteReader::new(&w.buf);
-            prop_assert_eq!(r.varint().unwrap(), v);
-            prop_assert_eq!(r.svarint().unwrap(), s);
-            prop_assert!(r.is_empty());
+            assert_eq!(r.varint().unwrap(), v);
+            assert_eq!(r.svarint().unwrap(), s);
+            assert_eq!(r.svarint().unwrap(), s.wrapping_neg());
+            assert!(r.is_empty());
         }
+    }
 
-        #[test]
-        fn reader_never_panics(data: Vec<u8>) {
+    #[test]
+    fn reader_never_panics() {
+        let mut rng = crate::testrand::Rng::new(6);
+        for _ in 0..1000 {
+            let data = rng.bytes(200, 256);
             let mut r = ByteReader::new(&data);
             while !r.is_empty() {
-                if r.bytes().is_err() { break; }
+                if r.bytes().is_err() {
+                    break;
+                }
                 let _ = r.varint();
             }
         }

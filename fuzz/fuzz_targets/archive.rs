@@ -3,7 +3,7 @@
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = lode::tmp::tempdir().unwrap();
     let path = dir.path().join("f.lode");
     std::fs::write(&path, data).unwrap();
     if let Ok(a) = lode::reader::Archive::open(&path, &[]) {

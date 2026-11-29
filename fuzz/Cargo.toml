@@ -10,7 +10,6 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 lode-core = { path = "../crates/lode-core" }
-tempfile = "3"
 
 [[bin]]
 name = "metadata"

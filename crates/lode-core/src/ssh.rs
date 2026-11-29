@@ -12,7 +12,7 @@
 //! key exchange.
 
 use ssh_key::{HashAlg, PrivateKey};
-use zeroize::Zeroizing;
+use crate::zeroize::Zeroizing;
 
 use crate::crypto::{PublicKey, SecretKey};
 use crate::error::{Error, Result};
@@ -139,7 +139,7 @@ mod tests {
     /// Skipped when OpenSSH is not installed.
     #[test]
     fn real_ssh_keygen_keys() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tmp::tempdir().unwrap();
         let make = |name: &str, pass: &str| {
             std::process::Command::new("ssh-keygen")
                 .args(["-q", "-t", "ed25519", "-C", "demo", "-N", pass, "-f"])

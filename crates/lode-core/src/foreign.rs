@@ -29,7 +29,7 @@ const AE_IFDIR: u32 = 0o040000;
 const AE_IFLNK: u32 = 0o120000;
 
 struct Lib {
-    _lib: libloading::Library,
+    _lib: crate::sys::Library,
     read_new: unsafe extern "C" fn() -> *mut Archive,
     support_filter_all: unsafe extern "C" fn(*mut Archive) -> c_int,
     support_format_all: unsafe extern "C" fn(*mut Archive) -> c_int,
@@ -57,12 +57,12 @@ fn lib() -> Option<&'static Lib> {
     static LIB: OnceLock<Option<Lib>> = OnceLock::new();
     LIB.get_or_init(|| {
         // SAFETY: loading the system libarchive; its initialisers are benign.
-        let lib = unsafe { libloading::Library::new("libarchive.so.13") }.ok()?;
+        let lib = crate::sys::Library::open("libarchive.so.13")?;
         macro_rules! sym {
             ($name:literal) => {
                 // SAFETY: the symbol has the C signature of the field it is
                 // stored in (libarchive 3.x stable ABI).
-                *unsafe { lib.get(concat!($name, "\0").as_bytes()) }.ok()?
+                unsafe { lib.sym($name) }?
             };
         }
         Some(Lib {

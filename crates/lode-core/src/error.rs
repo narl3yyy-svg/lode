@@ -7,49 +7,61 @@ use std::path::PathBuf;
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// Everything that can go wrong while reading or writing an archive.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub enum Error {
-    #[error(transparent)]
-    Io(#[from] io::Error),
-
-    #[error("{}: {err}", path.display())]
+    Io(io::Error),
     PathIo { path: PathBuf, err: io::Error },
-
-    #[error("not a Lode archive (bad magic)")]
     NotAnArchive,
-
-    #[error("unsupported archive format version {0} (this build reads up to {1})")]
+    /// Format version found, and the newest this build reads.
     UnsupportedVersion(u16, u16),
-
-    #[error("archive is corrupt: {0}")]
     Corrupt(String),
-
-    #[error("archive is encrypted: a password or key is required")]
     KeyRequired,
-
-    #[error("wrong password or key")]
     WrongKey,
-
-    #[error("the SSH key is protected with a passphrase")]
     KeyLocked,
-
-    #[error("authentication failed: data was modified or damaged ({0})")]
     AuthFailed(String),
-
-    #[error("invalid argument: {0}")]
     InvalidArgument(String),
-
-    #[error("unsafe path in archive: {0}")]
     UnsafePath(String),
-
-    #[error("{0} already exists (use --overwrite or --skip-existing)")]
     AlreadyExists(PathBuf),
-
-    #[error("not found in archive: {0}")]
     NotFound(String),
-
-    #[error("operation cancelled")]
     Cancelled,
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Io(e) => write!(f, "{e}"),
+            Error::PathIo { path, err } => write!(f, "{}: {err}", path.display()),
+            Error::NotAnArchive => f.write_str("not a Lode archive (bad magic)"),
+            Error::UnsupportedVersion(v, max) => {
+                write!(f, "unsupported archive format version {v} (this build reads up to {max})")
+            }
+            Error::Corrupt(m) => write!(f, "archive is corrupt: {m}"),
+            Error::KeyRequired => f.write_str("archive is encrypted: a password or key is required"),
+            Error::WrongKey => f.write_str("wrong password or key"),
+            Error::KeyLocked => f.write_str("the SSH key is protected with a passphrase"),
+            Error::AuthFailed(m) => write!(f, "authentication failed: data was modified or damaged ({m})"),
+            Error::InvalidArgument(m) => write!(f, "invalid argument: {m}"),
+            Error::UnsafePath(m) => write!(f, "unsafe path in archive: {m}"),
+            Error::AlreadyExists(p) => write!(f, "{} already exists (use --overwrite or --skip-existing)", p.display()),
+            Error::NotFound(m) => write!(f, "not found in archive: {m}"),
+            Error::Cancelled => f.write_str("operation cancelled"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Io(e) | Error::PathIo { err: e, .. } => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(e: io::Error) -> Self {
+        Error::Io(e)
+    }
 }
 
 impl Error {

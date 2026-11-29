@@ -241,7 +241,7 @@ pub fn encode_block(raw: &[u8], lens: &[u32], class: Class, cfg: CodecSettings) 
     // both ways (concurrently) and the smaller result wins.
     let (mut data, lcm) = if mode == Mode::Smallest && class != Class::Compressed {
         let table_bits = cm::table_bits_for(raw.len());
-        let (z, c) = rayon::join(|| zstd_compress(&filtered, level), || cm::compress(&filtered, table_bits));
+        let (z, c) = crate::par::join(|| zstd_compress(&filtered, level), || cm::compress(&filtered, table_bits));
         (z?, Some((table_bits, c)))
     } else {
         (zstd_compress(&filtered, level)?, None)

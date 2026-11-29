@@ -12,7 +12,7 @@ use lode::crypto::{Credential, KdfParams, SecretKey};
 use lode::extract::{extract, ExtractOptions, Overwrite};
 use lode::reader::Archive;
 use lode::writer::{append, create, Output, WriteOptions};
-use zeroize::Zeroizing;
+use lode::zeroize::Zeroizing;
 
 fn rng(seed: u64) -> impl FnMut() -> u64 {
     let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
@@ -104,7 +104,7 @@ extern "C" {
 }
 
 fn xattr_set(p: &Path, k: &str, v: &[u8]) -> std::io::Result<()> {
-    xattr::set(p, k, v)
+    lode::sys::xattr_set(p, k.as_bytes(), v)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -138,10 +138,11 @@ fn snapshot(root: &Path) -> BTreeMap<Vec<u8>, Node> {
             } else {
                 "other"
             };
-            let mut xattrs: Vec<(String, Vec<u8>)> = xattr::list(&p)
+            let mut xattrs: Vec<(String, Vec<u8>)> = lode::sys::xattr_list(&p)
                 .map(|l| {
-                    l.filter(|n| n.to_string_lossy().starts_with("user."))
-                        .map(|n| (n.to_string_lossy().into_owned(), xattr::get(&p, &n).unwrap().unwrap()))
+                    l.into_iter()
+                        .filter(|n| n.starts_with(b"user."))
+                        .map(|n| (String::from_utf8_lossy(&n).into_owned(), lode::sys::xattr_get(&p, &n).unwrap().unwrap()))
                         .collect()
                 })
                 .unwrap_or_default();
@@ -196,13 +197,13 @@ fn extract_all(archive: &Path, creds: &[Credential], dest: &Path) {
 }
 
 struct Env {
-    _dir: tempfile::TempDir,
+    _dir: lode::tmp::TempDir,
     root: PathBuf,
     src: PathBuf,
 }
 
 fn env() -> Env {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = lode::tmp::tempdir().unwrap();
     let root = dir.path().to_path_buf();
     let src = root.join("tree");
     make_tree(&src);
@@ -677,7 +678,7 @@ fn exclusions() {
 
 #[test]
 fn many_small_files_and_large_file_span_blocks() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = lode::tmp::tempdir().unwrap();
     let src = dir.path().join("many");
     fs::create_dir_all(&src).unwrap();
     for i in 0..2000 {
@@ -697,7 +698,7 @@ fn many_small_files_and_large_file_span_blocks() {
 
 #[test]
 fn random_corruption_never_panics() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = lode::tmp::tempdir().unwrap();
     let src = dir.path().join("small");
     fs::create_dir_all(src.join("d")).unwrap();
     fs::write(src.join("d/a.txt"), text(40_000, 1)).unwrap();

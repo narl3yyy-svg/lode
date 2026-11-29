@@ -569,7 +569,6 @@ pub fn decompress(comp: &[u8], raw_len: usize, tb: u32) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proptest::prelude::*;
 
     fn roundtrip(data: &[u8]) {
         let tb = table_bits_for(data.len());
@@ -621,16 +620,19 @@ mod tests {
         assert!(decompress(&c, 10, 40).is_err());
     }
 
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(64))]
-        #[test]
-        fn roundtrip_random(data in proptest::collection::vec(any::<u8>(), 0..3000)) {
-            roundtrip(&data);
+    #[test]
+    fn roundtrip_random() {
+        let mut r = crate::testrand::Rng::new(1);
+        for _ in 0..64 {
+            roundtrip(&r.bytes(3000, 256));
         }
+    }
 
-        #[test]
-        fn roundtrip_lowentropy(data in proptest::collection::vec(0u8..4, 0..6000)) {
-            roundtrip(&data);
+    #[test]
+    fn roundtrip_lowentropy() {
+        let mut r = crate::testrand::Rng::new(2);
+        for _ in 0..64 {
+            roundtrip(&r.bytes(6000, 4));
         }
     }
 }

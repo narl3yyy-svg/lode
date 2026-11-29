@@ -28,7 +28,6 @@ use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
 
-use rayon::prelude::*;
 
 use crate::bytes::{ByteReader, ByteWriter};
 use crate::error::{Error, Result};
@@ -282,10 +281,8 @@ pub fn protect(file: &mut File, trailer: &Trailer, ppm: u32) -> Result<Trailer> 
     while s0 < l.s {
         let s1 = (s0 + batch).min(l.s);
         let stripes = read_batch(file, &l, s0, s1)?;
-        let results: Vec<Result<Encoded>> = stripes
-            .par_iter()
-            .enumerate()
-            .map(|(i, shards)| {
+        let numbered: Vec<(usize, &_)> = stripes.iter().enumerate().collect();
+        let results: Vec<Result<Encoded>> = crate::par::map(&numbered, |&(i, shards)| {
                 let st = s0 + i as u64;
                 if shards.iter().any(|(_, full)| !full) {
                     return Err(Error::corrupt("protected region is shorter than expected"));
@@ -298,8 +295,7 @@ pub fn protect(file: &mut File, trailer: &Trailer, ppm: u32) -> Result<Trailer> 
                 )
                 .map_err(|e| Error::Io(io::Error::other(format!("reed-solomon: {e}"))))?;
                 Ok((st, hashes, parity))
-            })
-            .collect();
+            });
         for r in results {
             let (st, hashes, parity) = r?;
             for (k, h) in hashes.into_iter().enumerate() {

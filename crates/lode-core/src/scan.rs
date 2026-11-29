@@ -150,11 +150,12 @@ pub fn stat_entry(
         }
     }
     if xattrs {
-        if let Ok(list) = xattr::list(source) {
+        if let Ok(list) = crate::sys::xattr_list(source) {
             let mut v: Vec<(Vec<u8>, Vec<u8>)> = list
+                .into_iter()
                 .filter_map(|name| {
-                    let value = xattr::get(source, &name).ok()??;
-                    Some((name.as_bytes().to_vec(), value))
+                    let value = crate::sys::xattr_get(source, &name).ok()??;
+                    Some((name, value))
                 })
                 .collect();
             v.sort();

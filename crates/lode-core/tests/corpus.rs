@@ -29,7 +29,7 @@ use lode::crypto::{Credential, KdfParams, PublicKey, SecretKey};
 use lode::extract::{extract, ExtractOptions};
 use lode::reader::Archive;
 use lode::writer::{append, create, Output, WriteOptions};
-use zeroize::Zeroizing;
+use lode::zeroize::Zeroizing;
 
 fn corpus() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus")
@@ -359,7 +359,7 @@ fn write_manifests(name: &str, creds: &[Credential]) {
     let a = Arc::new(Archive::open(&corpus().join(format!("{name}.lode")), creds).unwrap());
     let gens = a.index().generations.len() as u64;
     for g in 1..=gens {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = lode::tmp::tempdir().unwrap();
         extract_view(&a, Some(g), dir.path());
         fs::write(corpus().join(format!("{name}.g{g}.manifest")), manifest(dir.path())).unwrap();
     }
@@ -371,7 +371,7 @@ fn generate() {
     let dir = corpus();
     fs::create_dir_all(dir.join("keys")).unwrap();
     fs::create_dir_all(dir.join("zstd")).unwrap();
-    let src = tempfile::tempdir().unwrap();
+    let src = lode::tmp::tempdir().unwrap();
     let full = src.path().join("full");
     let small = src.path().join("small");
     full_tree(&full);
@@ -539,7 +539,7 @@ fn old_archives_extract_exactly() {
             let gens = a.index().generations.len() as u64;
             for g in 1..=gens {
                 let want = fs::read_to_string(corpus().join(format!("{}.g{g}.manifest", f.name))).unwrap();
-                let dir = tempfile::tempdir().unwrap();
+                let dir = lode::tmp::tempdir().unwrap();
                 extract_view(&a, Some(g), dir.path());
                 let got = manifest(dir.path());
                 compare(f.name, g, &want, &got, xattrs_supported(dir.path()));
@@ -598,7 +598,7 @@ impl CloneCred for Credential {
 fn old_recovery_data_repairs() {
     for name in ["balanced", "fast", "generations", "password"] {
         let orig = fs::read(corpus().join(format!("{name}.lode"))).unwrap();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = lode::tmp::tempdir().unwrap();
         let p = dir.path().join("damaged.lode");
         fs::write(&p, &orig).unwrap();
         let f = fs::File::options().read(true).write(true).open(&p).unwrap();

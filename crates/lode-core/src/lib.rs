@@ -22,13 +22,19 @@ pub mod error;
 pub mod extract;
 pub mod foreign;
 pub mod format;
+pub mod par;
 pub mod reader;
 pub mod recovery;
 pub mod scan;
 pub mod ssh;
-mod sys;
+pub mod sys;
+pub mod tmp;
 pub mod verify;
 pub mod writer;
+pub mod zeroize;
+
+#[cfg(test)]
+pub(crate) mod testrand;
 
 pub use error::{Error, Result};
 

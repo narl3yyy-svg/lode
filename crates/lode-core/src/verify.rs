@@ -6,7 +6,6 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use rayon::prelude::*;
 
 use crate::catalog::{decode_catalog, DataInfo, Generation, Index, Kind, RecordInfo, Segment};
 use crate::crypto::{unlock, Credential, Keys};
@@ -40,10 +39,7 @@ impl VerifyReport {
 pub fn verify(archive: &Archive, progress: Option<&Arc<Progress>>) -> Result<VerifyReport> {
     let idx = archive.index();
     let mut rep = VerifyReport { records: idx.records.len() as u64, ..Default::default() };
-    let results: Vec<(u64, std::result::Result<u64, String>)> = idx
-        .records
-        .par_iter()
-        .map(|r| {
+    let results: Vec<(u64, std::result::Result<u64, String>)> = crate::par::map(&idx.records, |r| {
             let res = match r.rtype {
                 RecordType::Data => archive.load_block(r.seq).map(|b| b.raw.len() as u64),
                 RecordType::Catalog => archive.catalog(r.seq).map(|_| 0),
@@ -53,8 +49,7 @@ pub fn verify(archive: &Archive, progress: Option<&Arc<Progress>>) -> Result<Ver
                 p.bytes_read.fetch_add(r.len, Ordering::Relaxed);
             }
             (r.seq, res.map_err(|e| e.to_string()))
-        })
-        .collect();
+    });
     let mut bad_blocks = std::collections::HashSet::new();
     for (seq, res) in results {
         match res {
@@ -199,14 +194,14 @@ pub fn salvage(path: &Path, creds: &[Credential]) -> Result<(Archive, SalvageRep
     }
 
     // Validate candidates (keyless hash check), keeping one per sequence number.
-    let valid: Vec<(u64, RecordHeader)> = found
-        .par_iter()
-        .filter_map(|&(off, rh)| {
-            let buf = read_at(&file, off, rh.total_len() as usize).ok()?;
-            check_record(&buf[..RECORD_HEADER_LEN], &buf[RECORD_HEADER_LEN..]).ok()?;
-            Some((off, rh))
-        })
-        .collect();
+    let valid: Vec<(u64, RecordHeader)> = crate::par::map(&found, |&(off, rh)| {
+        let buf = read_at(&file, off, rh.total_len() as usize).ok()?;
+        check_record(&buf[..RECORD_HEADER_LEN], &buf[RECORD_HEADER_LEN..]).ok()?;
+        Some((off, rh))
+    })
+    .into_iter()
+    .flatten()
+    .collect();
     rep.records_found = valid.len() as u64;
 
     let mut records: BTreeMap<u64, RecordInfo> = BTreeMap::new();
