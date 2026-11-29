@@ -881,6 +881,14 @@ impl LodeApp {
                     })
                 }
                 "archive-empty" => self.page = Page::Archive,
+                "dialog:newfolder" => {
+                    self.open_dialog(DialogKind::Folder { action: "Extract here" }, "Extract to", None, |v| {
+                        v.into_iter().next().map(Picked::ExtractToFor)
+                    });
+                    if let Some(d) = &mut self.dialog {
+                        d.fd.start_new_folder("Game backups".into());
+                    }
+                }
                 s @ ("result" | "result:compact" | "result:fail") => {
                     self.compact = s == "result:compact";
                     self.result = Some(if s == "result:fail" {

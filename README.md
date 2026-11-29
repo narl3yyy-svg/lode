@@ -113,7 +113,8 @@ light theme that follows your system:
   password-protected archive keeps the same password. Extraction uses the same protections
   as `.lode` archives (no `../` or absolute paths, never writing through symlinks).
 * **Lode's own file dialogs** for adding files, saving and extracting, in the same look as the
-  rest of the app, with your Desktop/Documents/Downloads folders and drives in the sidebar.
+  rest of the app, with your Desktop/Documents/Downloads folders and drives in the sidebar, and
+  a **New folder** button when choosing where to extract or save.
 * **Browse archives** like folders, search them, open a file with a double-click, extract
   everything or just a selection, switch between saved versions, and **Verify** or **Repair**
   with one click.
@@ -358,7 +359,7 @@ Found a security issue? Please see [SECURITY.md](SECURITY.md).
 
 ## Status and versioning
 
-Lode is at **0.3.1**. Version 0.2 added the desktop app; 0.3 opens other archive formats. The on-disk format is **version 1** and
+Lode is at **0.3.2**. Version 0.2 added the desktop app; 0.3 opens other archive formats. The on-disk format is **version 1** and
 fully documented. Format changes before 1.0 will remain readable by newer releases or come
 with a migration path. See [CHANGELOG.md](CHANGELOG.md).
 

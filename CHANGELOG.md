@@ -4,6 +4,14 @@ All notable changes to Lode are documented here. The project follows
 [Semantic Versioning](https://semver.org/). The on-disk format has its own version
 number, documented in [docs/FORMAT.md](docs/FORMAT.md).
 
+## [0.3.2] - 2026-11-28
+
+### Added
+- **New folder** in the *Extract to* and *Save archive as* dialogs: name it, press Enter or
+  *Create*. When extracting, the new folder is selected so the button reads
+  *Extract into “name”*; when saving, Lode opens the new folder. Names with “/”, empty names
+  and existing names are refused with a clear message; Escape closes the row only.
+
 ## [0.3.1] - 2026-11-28
 
 ### Fixed
@@ -145,6 +153,7 @@ First public release. Archive format version 1.
 - **FUSE mount** (`lode mount`), `lode cat`, streaming to stdout, `lode protect`,
   `lode keygen`, `lode info` with archive root hash.
 
+[0.3.2]: https://github.com/narl3yyy-svg/lode/releases/tag/v0.3.2
 [0.3.1]: https://github.com/narl3yyy-svg/lode/releases/tag/v0.3.1
 [0.3.0]: https://github.com/narl3yyy-svg/lode/releases/tag/v0.3.0
 [0.2.2]: https://github.com/narl3yyy-svg/lode/releases/tag/v0.2.2

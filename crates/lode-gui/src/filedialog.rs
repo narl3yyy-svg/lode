@@ -54,6 +54,11 @@ pub struct FileDialog {
     places: Vec<(String, PathBuf, bool)>,
     focus_name: bool,
     focus_path: bool,
+    /// Name being typed for a new folder, while that row is shown.
+    new_folder: Option<String>,
+    focus_new_folder: bool,
+    /// Scroll the list to this entry on the next frame.
+    scroll_to: Option<PathBuf>,
 }
 
 /// `~/.config/user-dirs.dirs` entries such as `XDG_DESKTOP_DIR="$HOME/Desktop"`.
@@ -137,6 +142,24 @@ fn crumbs(dir: &Path) -> Vec<(String, Option<PathBuf>)> {
     out
 }
 
+/// Check a folder name typed by the user. Returns it trimmed.
+fn folder_name(typed: &str) -> Result<String, String> {
+    let name = typed.trim();
+    if name.is_empty() {
+        return Err("Type a name for the new folder.".into());
+    }
+    if name.contains('/') || name.contains('\0') {
+        return Err("A folder name cannot contain “/”.".into());
+    }
+    if name == "." || name == ".." {
+        return Err("Choose another name.".into());
+    }
+    if name.len() > 255 {
+        return Err("That name is too long.".into());
+    }
+    Ok(name.to_string())
+}
+
 fn list(dir: &Path) -> Result<Vec<FsEntry>, String> {
     let rd = std::fs::read_dir(dir).map_err(|e| match e.kind() {
         std::io::ErrorKind::PermissionDenied => "You do not have permission to open this folder.".to_string(),
@@ -195,6 +218,9 @@ impl FileDialog {
             places: places(),
             focus_name: true,
             focus_path: false,
+            new_folder: None,
+            focus_new_folder: false,
+            scroll_to: None,
         }
     }
 
@@ -209,6 +235,57 @@ impl FileDialog {
         self.dir = dir;
         self.selected.clear();
         self.error = None;
+        self.new_folder = None;
+    }
+
+    /// "New folder" is offered where the result is a place to write to.
+    fn can_create_folders(&self) -> bool {
+        matches!(self.kind, Kind::Folder { .. } | Kind::SaveArchive)
+    }
+
+    /// Show the "New folder" row with `name` typed in.
+    pub fn start_new_folder(&mut self, name: String) {
+        self.new_folder = Some(name);
+        self.focus_new_folder = true;
+        self.editing_path = None;
+    }
+
+    /// Create the folder typed in the "New folder" row inside the current
+    /// folder. A destination dialog selects it (so the main button reads
+    /// "Extract into “name”"); the save dialog opens it.
+    fn create_folder(&mut self) {
+        let Some(typed) = &self.new_folder else { return };
+        let name = match folder_name(typed) {
+            Ok(n) => n,
+            Err(e) => {
+                self.error = Some(e);
+                self.focus_new_folder = true;
+                return;
+            }
+        };
+        let path = self.dir.join(&name);
+        if path.symlink_metadata().is_ok() {
+            self.error = Some(format!("“{name}” already exists here."));
+            self.focus_new_folder = true;
+            return;
+        }
+        if let Err(e) = std::fs::create_dir(&path) {
+            self.error = Some(match e.kind() {
+                std::io::ErrorKind::PermissionDenied => "You do not have permission to create a folder here.".into(),
+                _ => format!("Cannot create “{name}”: {e}"),
+            });
+            return;
+        }
+        self.new_folder = None;
+        self.error = None;
+        if self.kind == Kind::SaveArchive {
+            self.go(path, true);
+        } else {
+            self.entries = list(&self.dir);
+            self.selected.clear();
+            self.selected.insert(path.clone());
+            self.scroll_to = Some(path);
+        }
     }
 
     fn visible(&self, e: &FsEntry) -> bool {
@@ -296,9 +373,12 @@ impl FileDialog {
         let mut outcome = Outcome::Open;
         let screen = ctx.content_rect().size();
         let width = (screen.x - 72.0).clamp(400.0, 900.0);
-        let list_h = (screen.y - 300.0).clamp(140.0, 420.0);
+        let row = if self.new_folder.is_some() { 56.0 } else { 0.0 }; // the "New folder" row
+        let list_h = (screen.y - 300.0 - row).clamp(120.0, 420.0);
         let mut nav: Option<PathBuf> = None;
         let mut go_back = false;
+        // While a new folder is being named, Enter and Escape belong to that row.
+        let naming = self.new_folder.is_some();
 
         let modal =
             egui::Modal::new(egui::Id::unique("lode-file-dialog")).frame(theme::modal_frame(ctx)).show(ctx, |ui| {
@@ -322,6 +402,11 @@ impl FileDialog {
                     if ui.add_enabled(parent.is_some(), egui::Button::new("⬆")).on_hover_text("Up one folder").clicked()
                     {
                         nav = parent;
+                    }
+                    if self.can_create_folders()
+                        && theme::toolbar_button(ui, "+  New folder").on_hover_text("Create a folder here").clicked()
+                    {
+                        self.start_new_folder(String::new());
                     }
                     match &mut self.editing_path {
                         Some(text) => {
@@ -383,6 +468,46 @@ impl FileDialog {
                         }
                     }
                 });
+
+                // "New folder" row: name, Create, Cancel.
+                let mut create = false;
+                let mut close_row = false;
+                if let Some(name) = &mut self.new_folder {
+                    egui::Frame::NONE
+                        .fill(p.input)
+                        .stroke(Stroke::new(1.0, p.accent.gamma_multiply(0.6)))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                let (r, _) = ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::hover());
+                                theme::paint_file_icon(ui.painter(), r.center(), true, p.gold);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if theme::toolbar_button(ui, "Cancel").clicked() {
+                                        close_row = true;
+                                    }
+                                    create |= theme::toolbar_button(ui, "Create").clicked();
+                                    let r = ui.add(
+                                        egui::TextEdit::singleline(name)
+                                            .hint_text("New folder name")
+                                            .desired_width(ui.available_width()),
+                                    );
+                                    // Once only: requesting focus every frame starves the window of events.
+                                    if std::mem::take(&mut self.focus_new_folder) {
+                                        r.request_focus();
+                                    }
+                                    create |= r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                                });
+                            });
+                        });
+                }
+                if close_row {
+                    self.new_folder = None;
+                    self.error = None;
+                } else if create {
+                    self.create_folder();
+                }
 
                 ui.horizontal_top(|ui| {
                     // Places.
@@ -466,92 +591,97 @@ impl FileDialog {
                                     }
                                     let row_h = 28.0;
                                     let multi = matches!(self.kind, Kind::Add { .. });
-                                    egui::ScrollArea::vertical()
-                                        .id_salt("files")
-                                        .auto_shrink([false, false])
-                                        .show_rows(ui, row_h, shown.len(), |ui, range| {
-                                            ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                                                for e in &shown[range] {
-                                                    let (rect, resp) = ui.allocate_exact_size(
-                                                        Vec2::new(ui.available_width(), row_h),
-                                                        Sense::click(),
+                                    let mut area =
+                                        egui::ScrollArea::vertical().id_salt("files").auto_shrink([false, false]);
+                                    if let Some(target) = self.scroll_to.take() {
+                                        if let Some(i) = shown.iter().position(|e| e.path == target) {
+                                            let step = row_h + ui.spacing().item_spacing.y;
+                                            area =
+                                                area.vertical_scroll_offset((i as f32 * step - list_h / 3.0).max(0.0));
+                                        }
+                                    }
+                                    area.show_rows(ui, row_h, shown.len(), |ui, range| {
+                                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                                            for e in &shown[range] {
+                                                let (rect, resp) = ui.allocate_exact_size(
+                                                    Vec2::new(ui.available_width(), row_h),
+                                                    Sense::click(),
+                                                );
+                                                let sel = self.selected.contains(&e.path);
+                                                let painter = ui.painter();
+                                                if sel {
+                                                    painter.rect_filled(
+                                                        rect,
+                                                        CornerRadius::same(6),
+                                                        p.accent.linear_multiply(0.22),
                                                     );
-                                                    let sel = self.selected.contains(&e.path);
-                                                    let painter = ui.painter();
-                                                    if sel {
-                                                        painter.rect_filled(
-                                                            rect,
-                                                            CornerRadius::same(6),
-                                                            p.accent.linear_multiply(0.22),
-                                                        );
-                                                    } else if resp.hovered() {
-                                                        painter.rect_filled(rect, CornerRadius::same(6), p.card_hover);
-                                                    }
-                                                    theme::paint_file_icon(
-                                                        painter,
-                                                        rect.left_center() + Vec2::new(16.0, 0.0),
-                                                        e.is_dir,
-                                                        if e.is_dir { p.gold } else { p.muted },
-                                                    );
-                                                    let name_w = (rect.width() - 260.0).max(80.0);
-                                                    let galley = painter.layout(
-                                                        e.name.clone(),
-                                                        egui::FontId::proportional(14.0),
-                                                        p.text,
-                                                        name_w,
-                                                    );
-                                                    let pos =
-                                                        rect.left_center() + Vec2::new(32.0, -galley.size().y / 2.0);
-                                                    painter
-                                                        .with_clip_rect(egui::Rect::from_min_size(
-                                                            rect.min,
-                                                            Vec2::new(name_w + 30.0, rect.height()),
-                                                        ))
-                                                        .galley(pos, galley, p.text);
-                                                    if !e.is_dir {
-                                                        painter.text(
-                                                            egui::pos2(rect.right() - 150.0, rect.center().y),
-                                                            egui::Align2::RIGHT_CENTER,
-                                                            human(e.size),
-                                                            egui::FontId::proportional(12.5),
-                                                            p.muted,
-                                                        );
-                                                    }
+                                                } else if resp.hovered() {
+                                                    painter.rect_filled(rect, CornerRadius::same(6), p.card_hover);
+                                                }
+                                                theme::paint_file_icon(
+                                                    painter,
+                                                    rect.left_center() + Vec2::new(16.0, 0.0),
+                                                    e.is_dir,
+                                                    if e.is_dir { p.gold } else { p.muted },
+                                                );
+                                                let name_w = (rect.width() - 260.0).max(80.0);
+                                                let galley = painter.layout(
+                                                    e.name.clone(),
+                                                    egui::FontId::proportional(14.0),
+                                                    p.text,
+                                                    name_w,
+                                                );
+                                                let pos = rect.left_center() + Vec2::new(32.0, -galley.size().y / 2.0);
+                                                painter
+                                                    .with_clip_rect(egui::Rect::from_min_size(
+                                                        rect.min,
+                                                        Vec2::new(name_w + 30.0, rect.height()),
+                                                    ))
+                                                    .galley(pos, galley, p.text);
+                                                if !e.is_dir {
                                                     painter.text(
-                                                        egui::pos2(rect.right() - 6.0, rect.center().y),
+                                                        egui::pos2(rect.right() - 150.0, rect.center().y),
                                                         egui::Align2::RIGHT_CENTER,
-                                                        crate::local_time(e.mtime),
+                                                        human(e.size),
                                                         egui::FontId::proportional(12.5),
                                                         p.muted,
                                                     );
-                                                    if resp.double_clicked() {
-                                                        if e.is_dir {
-                                                            nav = Some(e.path.clone());
-                                                        } else if matches!(
-                                                            self.kind,
-                                                            Kind::OpenArchive | Kind::OpenFile | Kind::Add { .. }
-                                                        ) {
-                                                            outcome = Outcome::Picked(vec![e.path.clone()]);
-                                                        } else if self.kind == Kind::SaveArchive {
-                                                            self.name = e.name.clone();
-                                                        }
-                                                    } else if resp.clicked() {
-                                                        let ctrl = ui.input(|i| i.modifiers.command);
-                                                        if multi && ctrl {
-                                                            if !self.selected.remove(&e.path) {
-                                                                self.selected.insert(e.path.clone());
-                                                            }
-                                                        } else {
-                                                            self.selected.clear();
+                                                }
+                                                painter.text(
+                                                    egui::pos2(rect.right() - 6.0, rect.center().y),
+                                                    egui::Align2::RIGHT_CENTER,
+                                                    crate::local_time(e.mtime),
+                                                    egui::FontId::proportional(12.5),
+                                                    p.muted,
+                                                );
+                                                if resp.double_clicked() {
+                                                    if e.is_dir {
+                                                        nav = Some(e.path.clone());
+                                                    } else if matches!(
+                                                        self.kind,
+                                                        Kind::OpenArchive | Kind::OpenFile | Kind::Add { .. }
+                                                    ) {
+                                                        outcome = Outcome::Picked(vec![e.path.clone()]);
+                                                    } else if self.kind == Kind::SaveArchive {
+                                                        self.name = e.name.clone();
+                                                    }
+                                                } else if resp.clicked() {
+                                                    let ctrl = ui.input(|i| i.modifiers.command);
+                                                    if multi && ctrl {
+                                                        if !self.selected.remove(&e.path) {
                                                             self.selected.insert(e.path.clone());
                                                         }
-                                                        if self.kind == Kind::SaveArchive && !e.is_dir {
-                                                            self.name = e.name.clone();
-                                                        }
+                                                    } else {
+                                                        self.selected.clear();
+                                                        self.selected.insert(e.path.clone());
+                                                    }
+                                                    if self.kind == Kind::SaveArchive && !e.is_dir {
+                                                        self.name = e.name.clone();
                                                     }
                                                 }
-                                            });
+                                            }
                                         });
+                                    });
                                 }
                             });
                         });
@@ -595,7 +725,10 @@ impl FileDialog {
                 });
             });
 
-        if modal.should_close() && matches!(outcome, Outcome::Open) {
+        if naming && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.new_folder = None;
+            self.error = None;
+        } else if modal.should_close() && matches!(outcome, Outcome::Open) {
             outcome = Outcome::Cancel; // Escape or click outside
         }
         // Keyboard: Enter confirms, Backspace goes up (when not typing).
@@ -603,6 +736,7 @@ impl FileDialog {
         if matches!(outcome, Outcome::Open)
             && ctx.input(|i| i.key_pressed(Key::Enter))
             && self.editing_path.is_none()
+            && !naming
             && self.can_accept()
         {
             if let Some(v) = self.accept() {
@@ -643,6 +777,35 @@ mod tests {
         assert_eq!(add.accept().unwrap(), vec![d.clone()]);
         let names: Vec<String> = add.entries.as_ref().unwrap().iter().map(|e| e.name.clone()).collect();
         assert_eq!(names, vec!["taken.lode".to_string()]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn new_folder() {
+        assert_eq!(folder_name("  Photos 2026 ").unwrap(), "Photos 2026");
+        for bad in ["", "   ", "a/b", ".", ".."] {
+            assert!(folder_name(bad).is_err(), "{bad:?}");
+        }
+        let d = std::env::temp_dir().join(format!("lode-fd-new-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        // Destination dialog: the new folder is created and selected.
+        let mut fd = FileDialog::new(Kind::Folder { action: "Extract here" }, "Extract to", Some(&d));
+        assert!(fd.can_create_folders());
+        fd.new_folder = Some("Games".into());
+        fd.create_folder();
+        assert!(d.join("Games").is_dir() && fd.new_folder.is_none() && fd.error.is_none());
+        assert_eq!(fd.accept().unwrap(), vec![d.join("Games")]);
+        assert_eq!(fd.primary_label(), "Extract into “Games”");
+        // Existing name: refused, the row stays open.
+        fd.new_folder = Some("Games".into());
+        fd.create_folder();
+        assert!(fd.error.is_some() && fd.new_folder.is_some());
+        // Save dialog: opens the new folder.
+        let mut save = FileDialog::new(Kind::SaveArchive, "Save", Some(&d.join("x.lode")));
+        save.new_folder = Some("Backups".into());
+        save.create_folder();
+        assert_eq!(save.dir, d.join("Backups"));
+        assert!(!FileDialog::new(Kind::OpenArchive, "Open", Some(&d)).can_create_folders());
         std::fs::remove_dir_all(&d).unwrap();
     }
 

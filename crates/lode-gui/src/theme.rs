@@ -217,10 +217,14 @@ enum Tone {
 /// mouse: secondary buttons light up with an accent outline (like the drop
 /// zone), the accent button brightens and gets a soft ring.
 fn button(ui: &mut Ui, text: &str, tone: Tone, enabled: bool, min_width: f32) -> Response {
+    button_sized(ui, text, tone, enabled, Vec2::new(min_width, 36.0))
+}
+
+fn button_sized(ui: &mut Ui, text: &str, tone: Tone, enabled: bool, min_size: Vec2) -> Response {
     let p = palette(ui.ctx());
     let font = FontId::proportional(14.5);
     let galley = ui.painter().layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER);
-    let size = Vec2::new((galley.size().x + 32.0).max(min_width), 36.0);
+    let size = Vec2::new((galley.size().x + 32.0).max(min_size.x), min_size.y);
     let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, text));
     if !ui.is_rect_visible(rect) {
@@ -275,6 +279,12 @@ pub fn primary(ui: &mut Ui, text: &str, enabled: bool) -> Response {
 /// Outlined secondary button.
 pub fn secondary(ui: &mut Ui, text: &str) -> Response {
     button(ui, text, Tone::Secondary, true, 0.0)
+}
+
+/// Compact outlined button for toolbars (same height as the other toolbar
+/// controls).
+pub fn toolbar_button(ui: &mut Ui, text: &str) -> Response {
+    button_sized(ui, text, Tone::Secondary, true, Vec2::new(0.0, ui.spacing().interact_size.y))
 }
 
 /// Red-tinted button for destructive or stopping actions.
