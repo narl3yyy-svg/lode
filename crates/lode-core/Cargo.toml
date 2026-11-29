@@ -13,4 +13,3 @@ name = "lode"
 
 [dependencies]
 zstd = { version = "0.13", default-features = false, features = ["arrays", "zdict_builder"] }
-reed-solomon-simd = "3"

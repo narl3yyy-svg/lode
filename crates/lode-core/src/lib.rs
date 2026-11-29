@@ -26,6 +26,7 @@ pub mod format;
 pub mod par;
 pub mod reader;
 pub mod recovery;
+pub mod rs;
 pub mod scan;
 pub mod ssh;
 pub mod sys;

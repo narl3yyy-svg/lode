@@ -4,7 +4,7 @@
 //! cut into fixed-size *shards*. Shards are grouped into *stripes* by
 //! **interleaving**: stripe `s` holds shards `s, s+S, s+2S, …` where `S` is the
 //! number of stripes. Each stripe gets parity shards computed with a
-//! Reed–Solomon code over GF(2^16) (`reed-solomon-simd`, O(n log n)).
+//! Reed–Solomon code over GF(2^16) ([`crate::rs`], O(n log n)).
 //!
 //! Interleaving matters: real damage is usually a contiguous run (bad sectors,
 //! a torn write). A run of damage is spread across all stripes, so any
@@ -287,12 +287,8 @@ pub fn protect(file: &mut File, trailer: &Trailer, ppm: u32) -> Result<Trailer> 
                 return Err(Error::corrupt("protected region is shorter than expected"));
             }
             let hashes: Vec<ShardHash> = shards.iter().map(|(s, _)| shard_hash(s)).collect();
-            let parity = reed_solomon_simd::encode(
-                shards.len(),
-                l.parity(st) as usize,
-                shards.iter().map(|(s, _)| s.as_slice()),
-            )
-            .map_err(|e| Error::Io(io::Error::other(format!("reed-solomon: {e}"))))?;
+            let refs: Vec<&[u8]> = shards.iter().map(|(s, _)| s.as_slice()).collect();
+            let parity = crate::rs::encode(shards.len(), l.parity(st) as usize, &refs)?;
             Ok((st, hashes, parity))
         });
         for r in results {
@@ -470,8 +466,7 @@ pub fn check(file: &File, repair: bool) -> Result<RepairReport> {
                     restored.iter().enumerate().filter(|(k, _)| !erased[*k]).map(|(k, s)| (k, s.as_slice()));
                 let recovery =
                     parity.iter().enumerate().filter(|(_, p)| p.1 == Some(true)).map(|(j, p)| (j, p.0.as_slice()));
-                let out = reed_solomon_simd::decode(count, pcount, originals, recovery)
-                    .map_err(|e| Error::Io(io::Error::other(format!("reed-solomon: {e}"))))?;
+                let out = crate::rs::decode(count, pcount, originals, recovery)?;
                 let mut all_ok = true;
                 for (k, sh) in out {
                     let idx = (k as u64 * l.s + st) as usize;
@@ -498,8 +493,8 @@ pub fn check(file: &File, repair: bool) -> Result<RepairReport> {
             }
             if bad_par > 0 {
                 // Data is complete now: regenerate parity.
-                let fresh = reed_solomon_simd::encode(count, pcount, restored.iter().map(|s| s.as_slice()))
-                    .map_err(|e| Error::Io(io::Error::other(format!("reed-solomon: {e}"))))?;
+                let refs: Vec<&[u8]> = restored.iter().map(|s| s.as_slice()).collect();
+                let fresh = crate::rs::encode(count, pcount, &refs)?;
                 for (j, sh) in fresh.iter().enumerate() {
                     if parity[j].1 != Some(true) {
                         let pos = l.parity_pos(st, j as u64);
