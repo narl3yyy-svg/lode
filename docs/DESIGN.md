@@ -118,7 +118,7 @@ identically wherever it appears.
 
 The protected region is cut into shards (4 KiB–1 MiB, scaled with archive size) and
 **interleaved** into stripes: stripe *s* holds shards *s, s+S, s+2S…*. Each stripe gets
-Reed–Solomon parity over GF(2¹⁶) via `reed-solomon-simd` (O(n log n), SIMD).
+Reed–Solomon parity over GF(2¹⁶) with an additive FFT (O(n log n); `crates/lode-core/src/rs.rs`, format appendix C).
 
 * Interleaving spreads a contiguous burst of damage over all stripes, so bursts up to
   about the parity percentage *of the whole archive* are repairable. Bursts are what real

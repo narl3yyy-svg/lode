@@ -4,6 +4,34 @@ All notable changes to Lode are documented here. The project follows
 [Semantic Versioning](https://semver.org/). The on-disk format has its own version
 number, documented in [docs/FORMAT.md](docs/FORMAT.md).
 
+## [0.5.0] - 2026-11-29
+
+### Changed
+- **Lode no longer depends on third-party code for anything that touches archives.** The
+  library and the `lode` command use only the Rust standard library (89 and 134 crates
+  before; 0 now). Written for Lode, from the published specifications:
+  - zstd compression and decompression (RFC 8878) and BLAKE3 (with an AVX2 path);
+  - SHA-2, BLAKE2b, XChaCha20-Poly1305, Argon2id, X25519 and AES;
+  - the OpenSSH private-key reader (every cipher `ssh-keygen` offers) with bcrypt_pbkdf;
+  - the Reed–Solomon recovery code, producing exactly the recovery data of earlier
+    releases;
+  - the command-line parser, password prompt and the FUSE server behind `lode mount`.
+- Archives are fully compatible in both directions: 0.4.1 reads, verifies and repairs
+  archives made by 0.5.0 and the other way round. Sizes are the same or slightly smaller;
+  Smallest mode is up to 8 % larger on binary data that context mixing does not suit.
+- The desktop app draws with OpenGL only (the Vulkan renderer and its 70 crates are gone)
+  and needs 216 crates instead of 342. Settings files and the logo no longer need
+  parsing or SVG libraries.
+- Binaries are smaller: `lode` 1.7 MB (was 3.2 MB), `lode-gui` 15 MB (was 26 MB).
+
+### Added
+- `docs/FORMAT.md` now specifies everything: the LCM context-mixing codec, the filters
+  and the Reed–Solomon code are described completely, and the standards used are cited.
+- A golden corpus of archives written by 0.4.1 (every codec, filter, encryption type,
+  generations, recovery data) that every release must extract, decrypt and repair exactly.
+- Each release includes `lode-VERSION-source.tar.xz`, which builds without internet
+  access; `rust-toolchain.toml` pins the Rust release. CI builds it offline.
+
 ## [0.4.1] - 2026-11-28
 
 ### Changed
@@ -181,6 +209,7 @@ First public release. Archive format version 1.
 - **FUSE mount** (`lode mount`), `lode cat`, streaming to stdout, `lode protect`,
   `lode keygen`, `lode info` with archive root hash.
 
+[0.5.0]: https://github.com/narl3yyy-svg/lode/releases/tag/v0.5.0
 [0.4.1]: https://github.com/narl3yyy-svg/lode/releases/tag/v0.4.1
 [0.4.0]: https://github.com/narl3yyy-svg/lode/releases/tag/v0.4.0
 [0.3.2]: https://github.com/narl3yyy-svg/lode/releases/tag/v0.3.2

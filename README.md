@@ -190,6 +190,9 @@ software you already had is never removed. Your `.lode` archives are never touch
 cargo install --path crates/lode-cli          # Rust 1.85 or newer
 ```
 
+This downloads nothing: the `lode` command and its library use only the Rust standard
+library. Every release also has a ready-made static binary that runs on any x86-64 Linux.
+
 `lode mount` needs FUSE 3 (`fusermount3`, package `fuse3`). To build without it:
 `cargo install --path crates/lode-cli --no-default-features`.
 
@@ -224,8 +227,8 @@ installed. Lode adds its own *Lode* submenu next to it. To hide Ark's entries, u
 * **Drag and drop / window icon on Wayland.** The windowing library Lode uses supports dropping
   files and window icons only on X11, so on a Wayland session Lode runs through XWayland
   (built into KDE Plasma and GNOME). To force native Wayland anyway: `LODE_WAYLAND=1 lode-gui`.
-* **The window does not open.** Lode draws with the GPU (Vulkan) and falls back to OpenGL, then
-  to software rendering automatically, for example when another program uses all GPU memory.
+* **The window does not open.** Lode draws with OpenGL and falls back to software rendering
+  automatically, for example when there is no working GPU driver.
   To force software rendering: `LODE_RENDERER=software lode-gui`.
 * **The right-click menu does not show up.** Make sure it is on in Lode › Settings, then restart
   Dolphin. The files are `~/.local/share/kio/servicemenus/lode-*.desktop`.
@@ -369,9 +372,35 @@ More detail: [`docs/DESIGN.md`](docs/DESIGN.md) · normative spec: [`docs/FORMAT
 
 Found a security issue? Please see [SECURITY.md](SECURITY.md).
 
+## Built to last
+
+An archive is only useful if something can still open it in twenty years. Lode is built so
+that its source alone is enough:
+
+* **No dependencies where it matters.** The archive library and the `lode` command use
+  nothing but the Rust standard library. Lode carries its own implementations, written
+  from the published specifications and checked against their official test vectors, of:
+  - zstd (RFC 8878) and BLAKE3;
+  - XChaCha20-Poly1305, Argon2id and X25519;
+  - the OpenSSH key format;
+  - the Reed–Solomon recovery code.
+* **A complete specification.** [docs/FORMAT.md](docs/FORMAT.md) describes every byte and
+  every algorithm, including Lode's own context-mixing codec, so another program could read
+  `.lode` files from the document alone.
+* **Old archives keep working.** Archives written by earlier releases are kept in the
+  repository (`crates/lode-core/tests/corpus`). Every build must extract them byte for byte,
+  decrypt them and repair them after damage.
+* **Builds without the internet.** Each release includes `lode-VERSION-source.tar.xz`: the
+  source plus that of every crate the desktop app's window toolkit uses. It builds with
+  `cargo build --release --offline` (see `BUILDING-OFFLINE.md` inside).
+  `rust-toolchain.toml` names the exact Rust release used; every Rust release stays
+  downloadable from the Rust project.
+* **A binary that runs anywhere.** The static `lode` binary attached to each release needs
+  no libraries at all. Keep a copy next to your backups.
+
 ## Status and versioning
 
-Lode is at **0.4.1**. Version 0.2 added the desktop app; 0.3 opens other archive formats; 0.4 locks archives with SSH keys. The on-disk format is **version 1** and
+Lode is at **0.5.0**. Version 0.2 added the desktop app; 0.3 opens other archive formats; 0.4 locks archives with SSH keys; 0.5 removed every third-party dependency from the library and the command line. The on-disk format is **version 1** and
 fully documented. Format changes before 1.0 will remain readable by newer releases or come
 with a migration path. See [CHANGELOG.md](CHANGELOG.md).
 
