@@ -12,7 +12,7 @@ use lode::crypto::Credential;
 use lode::extract::{ExtractOptions, ExtractReport, Overwrite};
 use lode::reader::Archive;
 use lode::writer::{Output, Progress, Summary, WriteOptions};
-use zeroize::Zeroizing;
+use lode::zeroize::Zeroizing;
 
 /// An archive in another format (zip, 7z, tar, ...), read with libarchive.
 pub struct ForeignInfo {
@@ -458,7 +458,7 @@ pub fn convert(ctx: &egui::Context, path: PathBuf, pw: Option<Zeroizing<Vec<u8>>
             _ => stem,
         };
         let output = free_path(&dir, &stem, ".lode");
-        let staging = match tempfile::Builder::new().prefix(".lode-convert-").tempdir_in(&dir) {
+        let staging = match lode::tmp::TempDir::new_in(&dir, ".lode-convert-") {
             Ok(t) => t,
             Err(e) => return Outcome::Failed(format!("Cannot write in {}: {e}", dir.display())),
         };

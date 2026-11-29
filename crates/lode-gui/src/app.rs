@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui::{self, Align, CornerRadius, FontId, Layout, Margin, RichText, Sense, Vec2};
-use zeroize::{Zeroize, Zeroizing};
+use lode::zeroize::{Zeroize, Zeroizing};
 
 use lode::catalog::{Entry, Kind};
 use lode::crypto::{Credential, SecretKey};
@@ -365,7 +365,6 @@ struct Dialog {
 
 impl LodeApp {
     pub fn new(cc: &eframe::CreationContext<'_>, launch: Launch) -> Self {
-        egui_extras::install_image_loaders(&cc.egui_ctx);
         theme::install(&cc.egui_ctx);
         let cfg = Config::load();
         apply_theme(&cc.egui_ctx, cfg.theme);
@@ -1102,12 +1101,8 @@ impl LodeApp {
         if n == shot_frame && self.job.is_none() || n == shot_frame + 3000 {
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| {
                 let (w, h) = (img.size[0] as u32, img.size[1] as u32);
-                if let Some(mut pix) = resvg::tiny_skia::Pixmap::new(w, h) {
-                    for (dst, c) in pix.pixels_mut().iter_mut().zip(img.pixels.iter()) {
-                        *dst = resvg::tiny_skia::ColorU8::from_rgba(c.r(), c.g(), c.b(), c.a()).premultiply();
-                    }
-                    let _ = pix.save_png(&out);
-                }
+                let rgba: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
+                let _ = std::fs::write(&out, crate::png::encode(w, h, &rgba));
                 std::process::exit(0);
             })));
         }
@@ -1122,9 +1117,7 @@ impl LodeApp {
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         let p = palette(ui.ctx());
         ui.horizontal(|ui| {
-            ui.add(
-                egui::Image::new(egui::include_image!("../../../assets/lode.svg")).fit_to_exact_size(Vec2::splat(34.0)),
-            );
+            ui.add(crate::logo::image(ui.ctx(), 34.0));
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.label(RichText::new("Lode").size(19.0).strong());
@@ -1447,10 +1440,7 @@ impl LodeApp {
             theme::card(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(10.0);
-                    ui.add(
-                        egui::Image::new(egui::include_image!("../../../assets/lode.svg"))
-                            .fit_to_exact_size(Vec2::splat(72.0)),
-                    );
+                    ui.add(crate::logo::image(ui.ctx(), 72.0));
                     ui.add_space(6.0);
                     if theme::primary(ui, "Open an archive…", self.dialog.is_none()).clicked() {
                         let start = self.cfg.recent.first().and_then(|r| r.parent()).map(Path::to_path_buf);
@@ -1517,10 +1507,7 @@ impl LodeApp {
         let file_len = self.opened.as_ref().map(|o| o.file_len).unwrap_or(0);
         theme::card(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.add(
-                    egui::Image::new(egui::include_image!("../../../assets/lode.svg"))
-                        .fit_to_exact_size(Vec2::splat(46.0)),
-                );
+                ui.add(crate::logo::image(ui.ctx(), 46.0));
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
                     ui.set_max_width((ui.available_width() - 40.0).max(120.0));
@@ -1890,7 +1877,14 @@ impl LodeApp {
                     if theme::secondary(ui, "Run the setup wizard again").clicked() {
                         self.wizard = Some(Wizard::new(&self.cfg));
                     }
-                    ui.hyperlink_to("Documentation and source code", "https://github.com/narl3yyy-svg/lode");
+                    let p = theme::palette(ui.ctx());
+                    if theme::ghost(ui, "Documentation and source code", p.accent)
+                        .on_hover_text("https://github.com/narl3yyy-svg/lode")
+                        .clicked()
+                    {
+                        let _ =
+                            std::process::Command::new("xdg-open").arg("https://github.com/narl3yyy-svg/lode").spawn();
+                    }
                 });
                 theme::muted(ui, format!("Lode {} · Archive format v1 · GPL-3.0-or-later", env!("CARGO_PKG_VERSION")));
             });
@@ -1926,9 +1920,7 @@ impl LodeApp {
             return;
         }
         ui.horizontal(|ui| {
-            ui.add(
-                egui::Image::new(egui::include_image!("../../../assets/lode.svg")).fit_to_exact_size(Vec2::splat(40.0)),
-            );
+            ui.add(crate::logo::image(ui.ctx(), 40.0));
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 let title = self.job.as_ref().map(|j| j.title.clone()).unwrap_or_else(|| "Lode".into());

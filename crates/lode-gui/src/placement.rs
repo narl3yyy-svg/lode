@@ -9,11 +9,10 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use crate::kv::{self, Value};
 use eframe::egui::{self, Pos2, Rect, Vec2};
-use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct WindowState {
     /// Centre of the last used Lode window, in logical points.
     pub center: Option<[f32; 2]>,
@@ -31,8 +30,32 @@ fn path() -> PathBuf {
     base.join("lode/window.toml")
 }
 
+fn pair(v: Option<&Value>) -> Option<[f32; 2]> {
+    let l = v?.list()?;
+    Some([l.first()?.num()? as f32, l.get(1)?.num()? as f32])
+}
+
+impl WindowState {
+    fn parse(text: &str) -> Option<Self> {
+        let m = kv::parse(text)?;
+        Some(Self {
+            center: pair(m.get("center")),
+            scale: m.get("scale").and_then(Value::num).unwrap_or(0.0) as f32,
+            size: pair(m.get("size")),
+        })
+    }
+
+    fn to_text(self) -> String {
+        let p = |n: &str, v: Option<[f32; 2]>| match v {
+            Some([a, b]) => format!("{n} = [{}, {}]\n", kv::number(a as f64), kv::number(b as f64)),
+            None => String::new(),
+        };
+        format!("{}scale = {}\n{}", p("center", self.center), kv::number(self.scale as f64), p("size", self.size))
+    }
+}
+
 pub fn load() -> WindowState {
-    std::fs::read_to_string(path()).ok().and_then(|s| toml::from_str(&s).ok()).unwrap_or_default()
+    std::fs::read_to_string(path()).ok().and_then(|s| WindowState::parse(&s)).unwrap_or_default()
 }
 
 fn save(state: &WindowState) {
@@ -41,12 +64,10 @@ fn save(state: &WindowState) {
     if std::fs::create_dir_all(dir).is_err() {
         return;
     }
-    if let Ok(s) = toml::to_string(state) {
-        // Several Lode windows may save at once: unique temp name, atomic rename.
-        let tmp = dir.join(format!(".window.toml.{}", std::process::id()));
-        if std::fs::write(&tmp, s).is_ok() && std::fs::rename(&tmp, &p).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
+    // Several Lode windows may save at once: unique temp name, atomic rename.
+    let tmp = dir.join(format!(".window.toml.{}", std::process::id()));
+    if std::fs::write(&tmp, state.to_text()).is_ok() && std::fs::rename(&tmp, &p).is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -159,6 +180,14 @@ mod tests {
 
     const LIST: &str = "Monitors: 3\n 0: +*DP-2 1920/598x1080/336+1920+1080  DP-2\n \
                         1: +HDMI-A-2 1600/443x900/249+320+180  HDMI-A-2\n 2: +DP-3 1920/476x1080/268+3840+0  DP-3\n";
+
+    #[test]
+    fn state_file_roundtrip() {
+        let s = WindowState { center: Some([3034.0, 1623.5]), scale: 1.25, size: Some([1080.0, 720.0]) };
+        assert_eq!(WindowState::parse(&s.to_text()), Some(s));
+        let old = WindowState::parse("center = [3034.0, 1623.0]\nscale = 1.0\nsize = [1080.0, 720.0]\n").unwrap();
+        assert_eq!(old.size, Some([1080.0, 720.0]));
+    }
 
     #[test]
     fn parses_xrandr() {

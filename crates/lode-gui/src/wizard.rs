@@ -114,10 +114,7 @@ impl Wizard {
         let p = palette(ui.ctx());
         ui.vertical_centered(|ui| {
             ui.add_space(6.0);
-            ui.add(
-                egui::Image::new(egui::include_image!("../../../assets/lode.svg"))
-                    .fit_to_exact_size(Vec2::splat(104.0)),
-            );
+            ui.add(crate::logo::image(ui.ctx(), 104.0));
             ui.add_space(8.0);
             ui.label(RichText::new("Welcome to Lode").size(28.0).strong());
             ui.label(RichText::new("Archives that are smaller, safer and repair themselves.").color(p.muted));
@@ -207,10 +204,7 @@ impl Wizard {
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 4.0;
                             ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::Image::new(egui::include_image!("../../../assets/lode.svg"))
-                                        .fit_to_exact_size(Vec2::splat(16.0)),
-                                );
+                                ui.add(crate::logo::image(ui.ctx(), 16.0));
                                 ui.label(RichText::new("Lode  ›").strong());
                             });
                             for (item, note) in [

@@ -15,7 +15,11 @@ mod config;
 mod filedialog;
 mod integrate;
 mod jobs;
+mod kv;
+mod logo;
 mod placement;
+#[cfg(feature = "screenshot")]
+mod png;
 mod theme;
 mod wizard;
 
@@ -43,14 +47,9 @@ Usage:
 
 /// Format a Unix time as local `YYYY-MM-DD HH:MM`.
 pub fn local_time(sec: i64) -> String {
-    // SAFETY: localtime_r writes into our zeroed struct; inputs are valid.
-    unsafe {
-        let t = sec as libc::time_t;
-        let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&t, &mut tm).is_null() {
-            return String::new();
-        }
-        format!("{:04}-{:02}-{:02} {:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
+    match lode::sys::local_time(sec) {
+        Some(t) => format!("{:04}-{:02}-{:02} {:02}:{:02}", t.year, t.month, t.day, t.hour, t.minute),
+        None => String::new(),
     }
 }
 
@@ -107,17 +106,7 @@ fn parse(args: &[String]) -> Result<Launch, String> {
 }
 
 fn window_icon() -> Option<Arc<egui::IconData>> {
-    use resvg::{tiny_skia, usvg};
-    let tree = usvg::Tree::from_data(integrate::ICON_SVG, &usvg::Options::default()).ok()?;
-    let size = 256u32;
-    let mut pix = tiny_skia::Pixmap::new(size, size)?;
-    let scale = size as f32 / tree.size().width().max(tree.size().height());
-    resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pix.as_mut());
-    let rgba = pix.pixels().iter().flat_map(|p| {
-        let c = p.demultiply();
-        [c.red(), c.green(), c.blue(), c.alpha()]
-    });
-    Some(Arc::new(egui::IconData { rgba: rgba.collect(), width: size, height: size }))
+    logo::window_icon()
 }
 
 fn main() -> ExitCode {
