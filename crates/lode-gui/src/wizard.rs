@@ -79,11 +79,7 @@ impl Wizard {
                                 if self.step > 0 && theme::secondary(ui, "Back").clicked() {
                                     self.step -= 1;
                                 }
-                                if self.step == 0
-                                    && ui
-                                        .add(egui::Button::new(RichText::new("Skip setup").color(p.muted)).frame(false))
-                                        .clicked()
-                                {
+                                if self.step == 0 && theme::ghost(ui, "Skip setup", p.muted).clicked() {
                                     self.step = STEPS - 1;
                                 }
                             });

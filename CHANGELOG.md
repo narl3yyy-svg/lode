@@ -4,6 +4,30 @@ All notable changes to Lode are documented here. The project follows
 [Semantic Versioning](https://semver.org/). The on-disk format has its own version
 number, documented in [docs/FORMAT.md](docs/FORMAT.md).
 
+## [0.3.1] - 2026-11-28
+
+### Fixed
+- The password dialog could freeze (no typing, no clicks), most often with several Lode
+  windows open: the password field asked for the keyboard focus on every frame, which on
+  X11 kept the window from receiving its events. It now asks once (and again after a wrong
+  password). The location field of the file dialog had the same problem.
+- Long archive names ran out of the sidebar item; they are now cut with "…" (full name on
+  hover). Long names in the archive header and the recent list are cut the same way.
+
+### Changed
+- New windows open on the screen where Lode was last used, centred on that spot, instead of
+  always on the first monitor. This includes *Open with Lode* and the small windows from the
+  right-click menu. The main window also remembers its size.
+  (X11/XWayland; saved in `~/.local/state/lode/window.toml`.)
+- Every button reacts to the mouse: outlined buttons light up with an accent outline, the
+  accent button brightens with a soft ring, close buttons turn red, and the theme switch,
+  breadcrumbs, check boxes (*Hidden files*, *Show password*) and recent archives highlight.
+- The "Created" window is now short: a green check (the archive was read back and every file
+  verified; details on hover) or a red cross, the original and archive size side by side with
+  a change badge and bars to scale, and the buttons *Open archive*, *Show in folder*, *Done*.
+  The right-click windows use the same layout and button names.
+- Dialogs have more padding.
+
 ## [0.3.0] - 2026-11-28
 
 ### Added
@@ -121,6 +145,7 @@ First public release. Archive format version 1.
 - **FUSE mount** (`lode mount`), `lode cat`, streaming to stdout, `lode protect`,
   `lode keygen`, `lode info` with archive root hash.
 
+[0.3.1]: https://github.com/narl3yyy-svg/lode/releases/tag/v0.3.1
 [0.3.0]: https://github.com/narl3yyy-svg/lode/releases/tag/v0.3.0
 [0.2.2]: https://github.com/narl3yyy-svg/lode/releases/tag/v0.2.2
 [0.2.1]: https://github.com/narl3yyy-svg/lode/releases/tag/v0.2.1

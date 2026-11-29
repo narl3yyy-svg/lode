@@ -163,6 +163,11 @@ fn add_script_fallbacks(ctx: &egui::Context) {
     }
 }
 
+/// Frame of Lode's dialogs (modals): roomy padding and rounded corners.
+pub fn modal_frame(ctx: &egui::Context) -> egui::Frame {
+    egui::Frame::popup(&ctx.global_style()).inner_margin(Margin::same(20)).corner_radius(CornerRadius::same(14))
+}
+
 /// A rounded card.
 pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     let p = palette(ui.ctx());
@@ -191,43 +196,325 @@ pub fn muted(ui: &mut Ui, text: impl Into<String>) -> Response {
     ui.label(RichText::new(text.into()).color(p.muted))
 }
 
-/// Filled accent button.
-pub fn primary(ui: &mut Ui, text: &str, enabled: bool) -> Response {
+/// Mix two colours (`t` = 0 gives `a`, 1 gives `b`).
+pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    a.lerp_to_gamma(b, t.clamp(0.0, 1.0))
+}
+
+/// Smooth 0..1 hover amount for a widget (fades in and out).
+fn hover_amount(ui: &Ui, resp: &Response) -> f32 {
+    ui.ctx().animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.12)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tone {
+    Primary,
+    Secondary,
+    Danger,
+}
+
+/// Lode's buttons, drawn by hand so that every one of them reacts to the
+/// mouse: secondary buttons light up with an accent outline (like the drop
+/// zone), the accent button brightens and gets a soft ring.
+fn button(ui: &mut Ui, text: &str, tone: Tone, enabled: bool, min_width: f32) -> Response {
     let p = palette(ui.ctx());
-    let fill = if enabled { p.accent } else { p.border };
-    let color = if enabled { p.accent_text } else { p.muted };
-    ui.add_enabled(
-        enabled,
-        egui::Button::new(RichText::new(text).strong().color(color))
-            .fill(fill)
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(10))
-            .min_size(Vec2::new(140.0, 36.0)),
-    )
+    let font = FontId::proportional(14.5);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER);
+    let size = Vec2::new((galley.size().x + 32.0).max(min_width), 36.0);
+    let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, text));
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
+    let h = if enabled { hover_amount(ui, &resp) } else { 0.0 };
+    let down = enabled && resp.is_pointer_button_down_on();
+    let radius = CornerRadius::same(10);
+    let painter = ui.painter();
+    let (fill, stroke, color) = match tone {
+        Tone::Primary if !enabled => (p.border, Stroke::NONE, p.muted),
+        Tone::Primary => {
+            let lit = mix(p.accent, Color32::WHITE, 0.16 * h);
+            let fill = if down { mix(p.accent, Color32::BLACK, 0.12) } else { lit };
+            if h > 0.0 {
+                painter.rect_stroke(
+                    rect.expand(1.5),
+                    CornerRadius::same(12),
+                    Stroke::new(3.0, p.accent.gamma_multiply(0.35 * h)),
+                    egui::StrokeKind::Outside,
+                );
+            }
+            (fill, Stroke::NONE, p.accent_text)
+        }
+        Tone::Secondary if !enabled => (p.card, Stroke::new(1.0, p.border), p.muted),
+        Tone::Secondary => (
+            mix(p.card, p.accent, if down { 0.22 } else { 0.12 * h }),
+            Stroke::new(1.0, mix(p.border, p.accent, h)),
+            p.text,
+        ),
+        Tone::Danger => (
+            mix(p.card, p.danger, if down { 0.22 } else { 0.12 * h }),
+            Stroke::new(1.0, mix(p.danger.gamma_multiply(0.6), p.danger, h)),
+            p.danger,
+        ),
+    };
+    painter.rect(rect, radius, fill, stroke, egui::StrokeKind::Inside);
+    let pos = rect.center() - galley.size() / 2.0;
+    painter.galley(pos, galley, color);
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+/// Filled accent button (the main action of a page or dialog).
+pub fn primary(ui: &mut Ui, text: &str, enabled: bool) -> Response {
+    button(ui, text, Tone::Primary, enabled, 140.0)
 }
 
 /// Outlined secondary button.
 pub fn secondary(ui: &mut Ui, text: &str) -> Response {
-    let p = palette(ui.ctx());
-    ui.add(
-        egui::Button::new(RichText::new(text).color(p.text))
-            .fill(p.card)
-            .stroke(Stroke::new(1.0, p.border))
-            .corner_radius(CornerRadius::same(10))
-            .min_size(Vec2::new(0.0, 36.0)),
-    )
+    button(ui, text, Tone::Secondary, true, 0.0)
 }
 
 /// Red-tinted button for destructive or stopping actions.
 pub fn danger(ui: &mut Ui, text: &str) -> Response {
+    button(ui, text, Tone::Danger, true, 0.0)
+}
+
+/// Round "×" button for closing or removing something. Turns red under the
+/// mouse.
+pub fn close_button(ui: &mut Ui, size: f32, tooltip: &str) -> Response {
     let p = palette(ui.ctx());
-    ui.add(
-        egui::Button::new(RichText::new(text).color(p.danger))
-            .fill(p.card)
-            .stroke(Stroke::new(1.0, p.danger.linear_multiply(0.6)))
-            .corner_radius(CornerRadius::same(10))
-            .min_size(Vec2::new(0.0, 34.0)),
-    )
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tooltip));
+    let h = hover_amount(ui, &resp);
+    let painter = ui.painter();
+    let c = rect.center();
+    if h > 0.0 {
+        painter.circle(
+            c,
+            size / 2.0,
+            p.danger.gamma_multiply(0.16 * h),
+            Stroke::new(1.0, p.danger.gamma_multiply(0.55 * h)),
+        );
+    }
+    let color = mix(p.muted, p.danger, h);
+    let a = size * 0.17;
+    let stroke = Stroke::new(1.7, color);
+    painter.line_segment([c + Vec2::new(-a, -a), c + Vec2::new(a, a)], stroke);
+    painter.line_segment([c + Vec2::new(a, -a), c + Vec2::new(-a, a)], stroke);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tooltip)
+}
+
+/// Frameless text button (links, breadcrumbs, "Clear") that gets a soft
+/// accent background under the mouse.
+pub fn ghost(ui: &mut Ui, text: &str, color: Color32) -> Response {
+    let p = palette(ui.ctx());
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(14.5), Color32::PLACEHOLDER);
+    let size = Vec2::new(galley.size().x + 14.0, 26.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, text));
+    let h = hover_amount(ui, &resp);
+    let painter = ui.painter();
+    if h > 0.0 {
+        painter.rect(
+            rect,
+            CornerRadius::same(7),
+            p.accent.gamma_multiply(0.12 * h),
+            Stroke::new(1.0, p.accent.gamma_multiply(0.45 * h)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    painter.galley(rect.center() - galley.size() / 2.0, galley, mix(color, p.accent, 0.6 * h));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Check box with its label inside one pill that highlights under the mouse.
+pub fn checkbox(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
+    let p = palette(ui.ctx());
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(14.0), Color32::PLACEHOLDER);
+    let box_size = 16.0;
+    let size = Vec2::new(10.0 + box_size + 8.0 + galley.size().x + 12.0, 30.0);
+    let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, *on, label));
+    let h = hover_amount(ui, &resp);
+    let t = ui.ctx().animate_bool_with_time(resp.id.with("on"), *on, 0.1);
+    let painter = ui.painter();
+    if h > 0.0 {
+        painter.rect(
+            rect,
+            CornerRadius::same(8),
+            p.accent.gamma_multiply(0.10 * h),
+            Stroke::new(1.0, p.accent.gamma_multiply(0.5 * h)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let b =
+        Rect::from_center_size(egui::pos2(rect.left() + 10.0 + box_size / 2.0, rect.center().y), Vec2::splat(box_size));
+    painter.rect(
+        b,
+        CornerRadius::same(4),
+        mix(p.input, p.accent, t),
+        Stroke::new(1.3, mix(mix(p.muted, p.accent, h), p.accent, t)),
+        egui::StrokeKind::Inside,
+    );
+    if t > 0.0 {
+        let c = b.center();
+        let pts = vec![c + Vec2::new(-4.0, 0.2), c + Vec2::new(-1.2, 3.0), c + Vec2::new(4.2, -2.8)];
+        painter.add(egui::Shape::line(pts, Stroke::new(1.8, p.accent_text.gamma_multiply(t))));
+    }
+    painter.galley(egui::pos2(b.right() + 8.0, rect.center().y - galley.size().y / 2.0), galley, p.text);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Full-width list row with an icon (e.g. recent archives).
+pub fn row_button(ui: &mut Ui, icon: &str, text: &str) -> Response {
+    let p = palette(ui.ctx());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, text));
+    let h = hover_amount(ui, &resp);
+    let painter = ui.painter();
+    if h > 0.0 {
+        painter.rect(
+            rect,
+            CornerRadius::same(8),
+            p.accent.gamma_multiply(0.10 * h),
+            Stroke::new(1.0, p.accent.gamma_multiply(0.45 * h)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let color = mix(p.text, p.accent, h);
+    painter.text(
+        rect.left_center() + Vec2::new(12.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        icon,
+        FontId::proportional(14.5),
+        color,
+    );
+    let galley = single_line(ui, text, FontId::proportional(14.0), color, rect.width() - 50.0);
+    let elided = galley.elided;
+    painter.galley(egui::pos2(rect.left() + 38.0, rect.center().y - galley.size().y / 2.0), galley, color);
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if elided {
+        resp.on_hover_text(text)
+    } else {
+        resp
+    }
+}
+
+/// Lay out one line of text, cut with "…" if it is wider than `max_width`.
+pub fn single_line(ui: &Ui, text: &str, font: FontId, color: Color32, max_width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_width.max(10.0));
+    ui.painter().layout_job(job)
+}
+
+/// Round success / failure mark: a green check or a red cross.
+pub fn status_mark(ui: &mut Ui, ok: bool, size: f32) -> Response {
+    let p = palette(ui.ctx());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let color = if ok { p.success } else { p.danger };
+    let painter = ui.painter();
+    let c = rect.center();
+    let r = size / 2.0;
+    painter.circle(c, r - 1.0, color.gamma_multiply(0.16), Stroke::new(1.5, color));
+    let stroke = Stroke::new((size * 0.075).max(2.0), color);
+    if ok {
+        let pts = vec![
+            c + Vec2::new(-0.30 * r, 0.02 * r),
+            c + Vec2::new(-0.08 * r, 0.25 * r),
+            c + Vec2::new(0.32 * r, -0.22 * r),
+        ];
+        painter.add(egui::Shape::line(pts, stroke));
+    } else {
+        let a = 0.26 * r;
+        painter.line_segment([c + Vec2::new(-a, -a), c + Vec2::new(a, a)], stroke);
+        painter.line_segment([c + Vec2::new(a, -a), c + Vec2::new(-a, a)], stroke);
+    }
+    resp
+}
+
+/// "Before → after" size card: both sizes side by side, a change badge and
+/// two bars drawn to scale.
+pub fn size_compare(ui: &mut Ui, before: u64, after: u64) -> Response {
+    let p = palette(ui.ctx());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 108.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect(rect, CornerRadius::same(12), p.input, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+    let inner = rect.shrink2(Vec2::new(18.0, 16.0));
+    let col_w = (inner.width() - 56.0) / 2.0;
+    let right_x = inner.right() - col_w;
+    let original_color = mix(p.muted, p.border, 0.35);
+
+    let label = |x: f32, dot: Color32, text: &str| {
+        painter.circle_filled(egui::pos2(x + 4.0, inner.top() + 7.5), 3.5, dot);
+        painter.text(
+            egui::pos2(x + 14.0, inner.top()),
+            egui::Align2::LEFT_TOP,
+            text,
+            FontId::proportional(12.5),
+            p.muted,
+        );
+    };
+    label(inner.left(), original_color, "Original");
+    label(right_x, p.accent, "Archive");
+    let value_y = inner.top() + 22.0;
+    for (x, n) in [(inner.left(), before), (right_x, after)] {
+        painter.text(egui::pos2(x, value_y), egui::Align2::LEFT_TOP, human(n), FontId::proportional(22.0), p.text);
+    }
+
+    // Change badge, top right.
+    if before > 0 {
+        let ratio = after as f64 / before as f64;
+        let change = (ratio - 1.0) * 100.0;
+        let (text, color) = if ratio >= 2.0 {
+            (format!("{ratio:.1}× larger"), p.gold) // tiny inputs: recovery data dominates
+        } else if change <= -0.05 {
+            (format!("−{:.1} %", -change), p.success)
+        } else if change >= 0.05 {
+            (format!("+{change:.1} %"), p.gold)
+        } else {
+            ("same size".to_string(), p.muted)
+        };
+        let g = painter.layout_no_wrap(text, FontId::proportional(12.0), color);
+        let pill = Rect::from_min_size(
+            egui::pos2(inner.right() - g.size().x - 16.0, inner.top() - 3.0),
+            g.size() + Vec2::new(16.0, 6.0),
+        );
+        painter.rect(
+            pill,
+            CornerRadius::same(255),
+            color.gamma_multiply(0.14),
+            Stroke::new(1.0, color.gamma_multiply(0.5)),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(pill.center() - g.size() / 2.0, g, color);
+    }
+
+    // Chevron between the two columns.
+    let mid = egui::pos2(inner.left() + col_w + 28.0, value_y + 13.0);
+    painter.circle(mid, 14.0, p.card, Stroke::new(1.0, p.border));
+    painter.add(egui::Shape::line(
+        vec![mid + Vec2::new(-2.5, -5.0), mid + Vec2::new(2.5, 0.0), mid + Vec2::new(-2.5, 5.0)],
+        Stroke::new(1.8, p.accent),
+    ));
+
+    // Bars to scale.
+    let max = before.max(after).max(1) as f32;
+    let bar = |y: f32, n: u64, color: Color32| {
+        let track = Rect::from_min_size(egui::pos2(inner.left(), y), Vec2::new(inner.width(), 5.0));
+        painter.rect_filled(track, CornerRadius::same(3), p.border.gamma_multiply(0.6));
+        let w = (inner.width() * n as f32 / max).max(5.0);
+        painter.rect_filled(Rect::from_min_size(track.min, Vec2::new(w, 5.0)), CornerRadius::same(3), color);
+    };
+    bar(inner.bottom() - 14.0, before, original_color);
+    bar(inner.bottom() - 5.0, after, p.accent);
+    resp
 }
 
 /// Vector folder / document icon centred on `c` (crisp at any scale,
@@ -314,12 +601,24 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
                 ui.spacing_mut().item_spacing.x = 3.0;
                 for (v, label) in options {
                     let sel = *value == *v;
-                    let b = egui::Button::new(RichText::new(*label).color(if sel { p.accent_text } else { p.text }))
-                        .fill(if sel { p.accent } else { Color32::TRANSPARENT })
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(8))
-                        .min_size(Vec2::new(96.0, 30.0));
-                    if ui.add(b).clicked() && !sel {
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(96.0, 30.0), Sense::click());
+                    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, sel, *label));
+                    let h = if sel { 0.0 } else { hover_amount(ui, &resp) };
+                    let painter = ui.painter();
+                    if sel {
+                        painter.rect_filled(rect, CornerRadius::same(8), p.accent);
+                    } else if h > 0.0 {
+                        painter.rect(
+                            rect,
+                            CornerRadius::same(8),
+                            p.accent.gamma_multiply(0.12 * h),
+                            Stroke::new(1.0, p.accent.gamma_multiply(0.55 * h)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    let color = if sel { p.accent_text } else { mix(p.text, p.accent, 0.5 * h) };
+                    painter.text(rect.center(), egui::Align2::CENTER_CENTER, *label, FontId::proportional(14.5), color);
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !sel {
                         *value = *v;
                         changed = true;
                     }
@@ -363,13 +662,8 @@ pub fn recovery_hint(percent: f32) -> String {
 pub fn nav_item(ui: &mut Ui, icon: &str, text: &str, selected: bool) -> Response {
     let p = palette(ui.ctx());
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::click());
-    let fill = if selected {
-        p.accent.linear_multiply(0.18)
-    } else if resp.hovered() {
-        p.card_hover
-    } else {
-        Color32::TRANSPARENT
-    };
+    let fill =
+        if selected { p.accent.linear_multiply(0.18) } else { p.accent.gamma_multiply(0.10 * hover_amount(ui, &resp)) };
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(10), fill);
     if selected {
@@ -384,14 +678,16 @@ pub fn nav_item(ui: &mut Ui, icon: &str, text: &str, selected: bool) -> Response
         FontId::proportional(16.0),
         color,
     );
-    painter.text(
-        rect.left_center() + Vec2::new(44.0, 0.0),
-        egui::Align2::LEFT_CENTER,
-        text,
-        FontId::proportional(14.5),
-        color,
-    );
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    // Long names (archives) are cut with "…" so they stay inside the pill.
+    let galley = single_line(ui, text, FontId::proportional(14.5), color, rect.width() - 44.0 - 12.0);
+    let elided = galley.elided;
+    painter.galley(egui::pos2(rect.left() + 44.0, rect.center().y - galley.size().y / 2.0), galley, color);
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if elided {
+        resp.on_hover_text(text)
+    } else {
+        resp
+    }
 }
 
 /// Dashed drop zone, drawn with exact centering. Large (icon + two lines)

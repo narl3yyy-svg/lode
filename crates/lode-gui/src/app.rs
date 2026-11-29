@@ -90,6 +90,10 @@ enum Prompt {
         pubkey_only: bool,
         /// An archive in another format (zip, 7z, ...): password only.
         foreign: bool,
+        /// Put the cursor in the password field on the next frame. Asked for
+        /// once, not every frame: requesting focus continuously starves the
+        /// window of events on X11, which froze the dialog.
+        focus: bool,
     },
     Exists {
         message: String,
@@ -110,8 +114,18 @@ struct ResultView {
     ok: bool,
     title: String,
     lines: Vec<String>,
+    /// Original and archive size, shown as a comparison card.
+    sizes: Option<(u64, u64)>,
+    /// Tooltip of the check mark.
+    mark_hint: Option<String>,
     show: Option<PathBuf>,
     open: Option<PathBuf>,
+}
+
+impl ResultView {
+    fn new(ok: bool, title: impl Into<String>, lines: Vec<String>) -> Self {
+        Self { ok, title: title.into(), lines, sizes: None, mark_hint: None, show: None, open: None }
+    }
 }
 
 #[derive(Clone)]
@@ -156,6 +170,7 @@ pub struct LodeApp {
     key_file: Option<PathBuf>,
     error: Option<String>,
     integration_error: Option<String>,
+    placement: crate::placement::Tracker,
 }
 
 fn ts_now() -> f64 {
@@ -316,6 +331,7 @@ impl LodeApp {
             key_file: None,
             error: None,
             integration_error: None,
+            placement: crate::placement::Tracker::new(!compact),
         };
         prune_previews();
         let ctx = &cc.egui_ctx;
@@ -410,6 +426,7 @@ impl LodeApp {
                     error: None,
                     pubkey_only,
                     foreign: false,
+                    focus: true,
                 });
             }
             Ok(_) => {
@@ -426,13 +443,7 @@ impl LodeApp {
     }
 
     fn fail(&mut self, msg: String) {
-        self.result = Some(ResultView {
-            ok: false,
-            title: "Something went wrong".into(),
-            lines: vec![msg],
-            show: None,
-            open: None,
-        });
+        self.result = Some(ResultView::new(false, "Something went wrong", vec![msg]));
     }
 
     fn create_clicked(&mut self, ctx: &egui::Context) {
@@ -520,52 +531,26 @@ impl LodeApp {
                 self.cfg.add_recent(path.clone());
                 self.pw1.zeroize();
                 self.pw2.zeroize();
-                let ratio = if summary.archive_bytes > 0 {
-                    summary.input_bytes as f64 / summary.archive_bytes as f64
-                } else {
-                    0.0
-                };
-                let mut lines = vec![
-                    match summary.dirs {
-                        0 => plural(summary.files, "file"),
-                        d => format!("{} and {}", plural(summary.files, "file"), plural(d, "folder")),
-                    },
-                    if ratio >= 1.0 {
-                        format!("{} → {}  ({ratio:.2}:1)", human(summary.input_bytes), human(summary.archive_bytes))
-                    } else {
-                        format!("{} → {}", human(summary.input_bytes), human(summary.archive_bytes))
-                    },
-                ];
-                if summary.dedup_bytes > 0 {
-                    lines.push(format!("{} of duplicate data stored only once", human(summary.dedup_bytes)));
-                }
+                // Kept short: a check mark (the archive was read back and
+                // every file verified), the size before and after, and only
+                // warnings worth reading.
+                let lines = summary.warnings.iter().take(5).map(|w| format!("⚠ {w}")).collect();
+                let mut hint = String::from("Verified: read back from disk and every file checked.");
                 if summary.recovery_bytes > 0 {
-                    lines.push(format!("Protected by {} of recovery data", human(summary.recovery_bytes)));
-                }
-                lines.push("Verified: read back from disk and every file checked".into());
-                if summary.input_bytes > 1 << 20 && summary.archive_bytes as f64 > summary.input_bytes as f64 * 0.95 {
-                    lines.push(format!(
-                        "These files were already compressed (like photos, videos, game data or other archives), \
-                         so there was almost nothing left to shrink. Lode stored them safely as they are{}.",
-                        if summary.recovery_bytes > 0 {
-                            format!(
-                                ", plus {} of recovery data that can repair the archive if it is ever damaged",
-                                human(summary.recovery_bytes)
-                            )
-                        } else {
-                            String::new()
-                        }
+                    hint.push_str(&format!(
+                        "\nIncludes {} of recovery data that can repair the archive if it is ever damaged.",
+                        human(summary.recovery_bytes)
                     ));
                 }
-                for w in summary.warnings.iter().take(5) {
-                    lines.push(format!("⚠ {w}"));
+                if summary.dedup_bytes > 0 {
+                    hint.push_str(&format!("\n{} of duplicate data stored only once.", human(summary.dedup_bytes)));
                 }
                 self.result = Some(ResultView {
-                    ok: true,
-                    title: format!("Created {}", jobs::file_name(&path)),
-                    lines,
+                    sizes: Some((summary.input_bytes, summary.archive_bytes)),
+                    mark_hint: Some(hint),
                     show: Some(path.clone()),
-                    open: Some(path),
+                    open: Some(path.clone()),
+                    ..ResultView::new(true, format!("Created {}", jobs::file_name(&path)), lines)
                 });
                 if !compact {
                     self.inputs.clear();
@@ -636,13 +621,8 @@ impl LodeApp {
                 for w in report.warnings.iter().take(5) {
                     lines.push(format!("⚠ {w}"));
                 }
-                self.result = Some(ResultView {
-                    ok: true,
-                    title: "Extraction complete".into(),
-                    lines,
-                    show: Some(dest),
-                    open: None,
-                });
+                self.result =
+                    Some(ResultView { show: Some(dest), ..ResultView::new(true, "Extraction complete", lines) });
             }
             Outcome::Verified { problems, physical_note, bytes } => {
                 let ok = problems.is_empty() && physical_note.is_none();
@@ -659,22 +639,12 @@ impl LodeApp {
                     lines.extend(problems.into_iter().take(8));
                     lines.push("Use Repair to fix damage with the recovery data.".into());
                 }
-                self.result = Some(ResultView {
-                    ok,
-                    title: if ok { "The archive is healthy".into() } else { "Damage found".into() },
-                    lines,
-                    show: None,
-                    open: None,
-                });
+                let title = if ok { "The archive is healthy" } else { "Damage found" };
+                self.result = Some(ResultView::new(ok, title, lines));
             }
             Outcome::Repaired { message, ok } => {
-                self.result = Some(ResultView {
-                    ok,
-                    title: if ok { "Repair finished".into() } else { "Repair incomplete".into() },
-                    lines: vec![message],
-                    show: None,
-                    open: None,
-                });
+                let title = if ok { "Repair finished" } else { "Repair incomplete" };
+                self.result = Some(ResultView::new(ok, title, vec![message]));
             }
             Outcome::Exists { message } => {
                 let (dest, entries) = self.pending_extract.take().unwrap_or_default();
@@ -693,20 +663,21 @@ impl LodeApp {
                     error: None,
                     pubkey_only: false,
                     foreign: true,
+                    focus: true,
                 });
                 return;
             }
             Outcome::WrongPassword => {
-                if let Some(Prompt::Password { error, input, .. }) = &mut self.prompt {
+                if let Some(Prompt::Password { error, input, focus, .. }) = &mut self.prompt {
                     *error = Some("Wrong password or key. Try again.".into());
                     input.zeroize();
                     input.clear();
+                    *focus = true;
                 }
                 return;
             }
             Outcome::Cancelled => {
-                self.result =
-                    Some(ResultView { ok: false, title: "Cancelled".into(), lines: vec![], show: None, open: None });
+                self.result = Some(ResultView::new(false, "Cancelled", vec![]));
             }
             Outcome::Failed(msg) => self.fail(msg),
         }
@@ -821,12 +792,25 @@ impl LodeApp {
 }
 
 impl eframe::App for LodeApp {
+    /// Developer aid (screenshot builds): `LODE_HOVER=x,y` puts the mouse
+    /// there, to check hover effects in screenshots.
+    #[cfg(feature = "screenshot")]
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if let Some((x, y)) = std::env::var("LODE_HOVER").ok().and_then(|v| {
+            let (x, y) = v.split_once(',')?;
+            Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+        }) {
+            raw_input.events.push(egui::Event::PointerMoved(egui::pos2(x, y)));
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         #[cfg(feature = "screenshot")]
         self.screenshot_hook(&ctx);
         self.poll(&ctx);
         self.handle_drops(&ctx);
+        self.placement.update(&ctx);
         let p = palette(&ctx);
 
         if let Some(w) = &mut self.wizard {
@@ -897,6 +881,21 @@ impl LodeApp {
                     })
                 }
                 "archive-empty" => self.page = Page::Archive,
+                s @ ("result" | "result:compact" | "result:fail") => {
+                    self.compact = s == "result:compact";
+                    self.result = Some(if s == "result:fail" {
+                        ResultView::new(false, "Something went wrong", vec!["Cannot read /nowhere: not found".into()])
+                    } else {
+                        let p = crate::config::home().join("Desktop/Desktop.lode");
+                        ResultView {
+                            sizes: Some((883_534_643, 907_478_220)),
+                            mark_hint: Some("Verified".into()),
+                            show: Some(p.clone()),
+                            open: Some(p),
+                            ..ResultView::new(true, "Created Desktop.lode", vec![])
+                        }
+                    });
+                }
                 s if s.starts_with("wizard:") => {
                     let mut w = Wizard::new(&self.cfg);
                     w.set_step(s[7..].parse().unwrap_or(0));
@@ -1012,7 +1011,7 @@ impl LodeApp {
                     }
                     if !self.inputs.is_empty() {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.add(egui::Button::new(RichText::new("Clear").color(p.muted)).frame(false)).clicked() {
+                            if theme::ghost(ui, "Clear", p.muted).clicked() {
                                 self.inputs.clear();
                                 if self.output_auto {
                                     self.output.clear();
@@ -1029,15 +1028,11 @@ impl LodeApp {
                         theme::paint_file_icon(ui.painter(), r.center(), f.is_dir(), p.gold);
                         ui.label(RichText::new(jobs::file_name(f)).strong());
                         let parent = f.parent().map(tilde).unwrap_or_default();
-                        let room = (ui.available_width() - 30.0).max(20.0);
+                        let room = (ui.available_width() - 36.0).max(20.0);
                         ui.allocate_ui_with_layout(Vec2::new(room, 20.0), Layout::left_to_right(Align::Center), |ui| {
                             ui.add(egui::Label::new(RichText::new(parent).color(p.muted).size(12.5)).truncate());
                         });
-                        if ui
-                            .add(egui::Button::new(RichText::new("✖").color(p.muted)).frame(false))
-                            .on_hover_text("Remove")
-                            .clicked()
-                        {
+                        if theme::close_button(ui, 24.0, "Remove").clicked() {
                             remove = Some(i);
                         }
                     });
@@ -1124,7 +1119,7 @@ impl LodeApp {
                                     .desired_width(w),
                             );
                             theme::strength_bar(ui, &self.pw1);
-                            ui.checkbox(&mut self.show_pw, "Show password");
+                            theme::checkbox(ui, &mut self.show_pw, "Show password");
                             if !self.pw2.is_empty() && *self.pw1 != *self.pw2 {
                                 ui.label(RichText::new("Passwords do not match").color(p.danger).size(12.5));
                             }
@@ -1222,14 +1217,9 @@ impl LodeApp {
                 ui.add_space(6.0);
                 theme::card(ui, |ui| {
                     theme::h2(ui, "Recent");
+                    ui.spacing_mut().item_spacing.y = 2.0;
                     for r in recent {
-                        let resp = ui
-                            .add(
-                                egui::Button::new(RichText::new(format!("📦  {}", r.display())).color(p.text))
-                                    .frame(false),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                        if resp.clicked() {
+                        if theme::row_button(ui, "📦", &tilde(&r)).clicked() {
                             self.begin_open(&ctx, r, Purpose::Browse);
                         }
                     }
@@ -1283,7 +1273,8 @@ impl LodeApp {
                 );
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
-                    ui.label(RichText::new(&name).size(19.0).strong());
+                    ui.set_max_width((ui.available_width() - 40.0).max(120.0));
+                    ui.add(egui::Label::new(RichText::new(&name).size(19.0).strong()).truncate());
                     theme::muted(
                         ui,
                         format!(
@@ -1334,11 +1325,7 @@ impl LodeApp {
                     });
                 });
                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                    if ui
-                        .add(egui::Button::new(RichText::new("✖").color(p.muted)).frame(false))
-                        .on_hover_text("Close archive")
-                        .clicked()
-                    {
+                    if theme::close_button(ui, 30.0, "Close archive").clicked() {
                         self.opened = None;
                         self.rows = None;
                     }
@@ -1428,7 +1415,7 @@ impl LodeApp {
         // Breadcrumb
         if self.search.trim().is_empty() {
             ui.horizontal(|ui| {
-                if ui.add(egui::Button::new(RichText::new("🏠").color(p.accent)).frame(false)).clicked() {
+                if theme::ghost(ui, "🏠", p.accent).on_hover_text("Top of the archive").clicked() {
                     self.dir.clear();
                     self.rows = None;
                 }
@@ -1437,8 +1424,8 @@ impl LodeApp {
                 for (i, c) in comps.iter().enumerate() {
                     ui.label(RichText::new("›").color(p.muted));
                     let last = i + 1 == comps.len();
-                    let t = RichText::new(String::from_utf8_lossy(c)).color(if last { p.text } else { p.accent });
-                    if ui.add(egui::Button::new(t).frame(false)).clicked() && !last {
+                    let label = String::from_utf8_lossy(c);
+                    if theme::ghost(ui, &label, if last { p.text } else { p.accent }).clicked() && !last {
                         self.dir = comps[..=i].join(&b'/');
                         self.rows = None;
                     }
@@ -1663,17 +1650,38 @@ impl LodeApp {
     fn compact_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let p = palette(&ctx);
+        if let Some(r) = self.result.as_ref().filter(|_| self.job.is_none()) {
+            Self::result_body(ui, r, &p);
+            if !self.queue.is_empty() {
+                theme::muted(ui, format!("{} more waiting", self.queue.len()));
+            }
+            ui.add_space(8.0);
+            let (show, open) = (r.show.clone(), r.open.clone());
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                if theme::primary(ui, "Done", true).clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                if let Some(s) = show {
+                    if theme::secondary(ui, "Show in folder").clicked() {
+                        show_in_folder(&s);
+                    }
+                }
+                if let Some(o) = open {
+                    if theme::secondary(ui, "Open archive").clicked() {
+                        let _ = std::process::Command::new(integrate::current_exe()).arg("open").arg(o).spawn();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+            });
+            return;
+        }
         ui.horizontal(|ui| {
             ui.add(
                 egui::Image::new(egui::include_image!("../../../assets/lode.svg")).fit_to_exact_size(Vec2::splat(40.0)),
             );
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                let title = match (&self.job, &self.result) {
-                    (Some(j), _) => j.title.clone(),
-                    (None, Some(r)) => r.title.clone(),
-                    _ => "Lode".into(),
-                };
+                let title = self.job.as_ref().map(|j| j.title.clone()).unwrap_or_else(|| "Lode".into());
                 ui.add(egui::Label::new(RichText::new(title).size(17.0).strong()).truncate());
                 if !self.queue.is_empty() {
                     theme::muted(ui, format!("{} more waiting", self.queue.len()));
@@ -1688,28 +1696,6 @@ impl LodeApp {
                 if theme::danger(ui, "Cancel").clicked() {
                     job.cancel();
                     self.queue.clear();
-                }
-            });
-            return;
-        }
-        if let Some(r) = &self.result {
-            Self::result_body(ui, r, &p);
-            ui.add_space(8.0);
-            let (show, open) = (r.show.clone(), r.open.clone());
-            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                if theme::primary(ui, "Close", true).clicked() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-                if let Some(s) = show {
-                    if theme::secondary(ui, "Show in folder").clicked() {
-                        show_in_folder(&s);
-                    }
-                }
-                if let Some(o) = open {
-                    if theme::secondary(ui, "Open in Lode").clicked() {
-                        let _ = std::process::Command::new(integrate::current_exe()).arg("open").arg(o).spawn();
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
                 }
             });
             return;
@@ -1750,16 +1736,25 @@ impl LodeApp {
         }
     }
 
+    /// A finished task: a green check (or red cross) with the title, then the
+    /// size comparison or the message lines.
     fn result_body(ui: &mut egui::Ui, r: &ResultView, p: &theme::Palette) {
-        let (icon, color) = if r.ok { ("✔", p.success) } else { ("⚠", p.danger) };
-        ui.horizontal_top(|ui| {
-            ui.label(RichText::new(icon).size(22.0).color(color));
-            ui.vertical(|ui| {
-                for l in &r.lines {
-                    ui.add(egui::Label::new(l.as_str()).wrap());
-                }
-            });
+        ui.horizontal(|ui| {
+            let mark = theme::status_mark(ui, r.ok, 40.0);
+            if let Some(h) = &r.mark_hint {
+                mark.on_hover_text(h.as_str());
+            }
+            ui.add_space(2.0);
+            ui.add(egui::Label::new(RichText::new(&r.title).size(17.0).strong()).truncate());
         });
+        ui.add_space(4.0);
+        if let Some((before, after)) = r.sizes {
+            theme::size_compare(ui, before, after);
+        }
+        for l in &r.lines {
+            let color = if l.starts_with('⚠') { p.gold } else { p.text };
+            ui.add(egui::Label::new(RichText::new(l.as_str()).color(color)).wrap());
+        }
     }
 
     fn job_modal(&mut self, ctx: &egui::Context) {
@@ -1769,7 +1764,7 @@ impl LodeApp {
         }
         let p = palette(ctx);
         let mut cancel = false;
-        egui::Modal::new(egui::Id::unique("job")).show(ctx, |ui| {
+        egui::Modal::new(egui::Id::unique("job")).frame(theme::modal_frame(ctx)).show(ctx, |ui| {
             ui.set_width(460.0);
             theme::h2(ui, &job.title);
             ui.add_space(6.0);
@@ -1794,12 +1789,10 @@ impl LodeApp {
         let p = palette(ctx);
         let mut close = false;
         let mut open: Option<PathBuf> = None;
-        egui::Modal::new(egui::Id::unique("result")).show(ctx, |ui| {
+        egui::Modal::new(egui::Id::unique("result")).frame(theme::modal_frame(ctx)).show(ctx, |ui| {
             ui.set_width(460.0);
-            theme::h2(ui, &r.title);
-            ui.add_space(6.0);
             Self::result_body(ui, r, &p);
-            ui.add_space(10.0);
+            ui.add_space(8.0);
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                 if theme::primary(ui, "Done", true).clicked() {
                     close = true;
@@ -1831,10 +1824,10 @@ impl LodeApp {
         let busy = self.job.is_some();
         match &mut self.prompt {
             None => {}
-            Some(Prompt::Password { path, purpose, input, error, pubkey_only, foreign }) => {
+            Some(Prompt::Password { path, purpose, input, error, pubkey_only, foreign, focus }) => {
                 let foreign = *foreign;
                 let key_file = self.key_file.clone();
-                egui::Modal::new(egui::Id::unique("pw")).show(ctx, |ui| {
+                egui::Modal::new(egui::Id::unique("pw")).frame(theme::modal_frame(ctx)).show(ctx, |ui| {
                     ui.set_width(420.0);
                     theme::h2(ui, "🔑 Encrypted archive");
                     theme::muted(ui, jobs::file_name(path));
@@ -1854,8 +1847,9 @@ impl LodeApp {
                                 .hint_text("Password")
                                 .desired_width(f32::INFINITY),
                         );
-                        if !busy {
+                        if *focus && !busy {
                             r.request_focus();
+                            *focus = false;
                         }
                         submit |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     }
@@ -1935,7 +1929,7 @@ impl LodeApp {
             }
             Some(Prompt::Exists { message, .. }) => {
                 let msg = message.clone();
-                egui::Modal::new(egui::Id::unique("exists")).show(ctx, |ui| {
+                egui::Modal::new(egui::Id::unique("exists")).frame(theme::modal_frame(ctx)).show(ctx, |ui| {
                     ui.set_width(440.0);
                     theme::h2(ui, "Files already exist");
                     ui.add(egui::Label::new(msg).wrap());

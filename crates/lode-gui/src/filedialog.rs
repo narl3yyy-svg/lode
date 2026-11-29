@@ -53,6 +53,7 @@ pub struct FileDialog {
     error: Option<String>,
     places: Vec<(String, PathBuf, bool)>,
     focus_name: bool,
+    focus_path: bool,
 }
 
 /// `~/.config/user-dirs.dirs` entries such as `XDG_DESKTOP_DIR="$HOME/Desktop"`.
@@ -193,6 +194,7 @@ impl FileDialog {
             error: None,
             places: places(),
             focus_name: true,
+            focus_path: false,
         }
     }
 
@@ -293,306 +295,305 @@ impl FileDialog {
         let p = palette(ctx);
         let mut outcome = Outcome::Open;
         let screen = ctx.content_rect().size();
-        let width = (screen.x - 40.0).clamp(420.0, 900.0);
-        let list_h = (screen.y - 260.0).clamp(160.0, 420.0);
+        let width = (screen.x - 72.0).clamp(400.0, 900.0);
+        let list_h = (screen.y - 300.0).clamp(140.0, 420.0);
         let mut nav: Option<PathBuf> = None;
         let mut go_back = false;
 
-        let modal = egui::Modal::new(egui::Id::unique("lode-file-dialog")).show(ctx, |ui| {
-            ui.set_width(width);
-            ui.horizontal(|ui| {
-                theme::h2(ui, &self.title);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .add(egui::Button::new(RichText::new("✖").color(p.muted)).frame(false))
-                        .on_hover_text("Cancel")
-                        .clicked()
-                    {
-                        outcome = Outcome::Cancel;
-                    }
-                    ui.checkbox(&mut self.show_hidden, "Hidden files");
-                });
-            });
-
-            // Toolbar: back, up, location.
-            ui.horizontal(|ui| {
-                if ui.add_enabled(!self.back.is_empty(), egui::Button::new("⬅")).on_hover_text("Back").clicked() {
-                    go_back = true;
-                }
-                let parent = self.dir.parent().map(Path::to_path_buf);
-                if ui.add_enabled(parent.is_some(), egui::Button::new("⬆")).on_hover_text("Up one folder").clicked() {
-                    nav = parent;
-                }
-                match &mut self.editing_path {
-                    Some(text) => {
-                        let r = ui.add(egui::TextEdit::singleline(text).desired_width(f32::INFINITY));
-                        r.request_focus();
-                        if r.lost_focus() {
-                            if ui.input(|i| i.key_pressed(Key::Enter)) {
-                                let t = text.trim();
-                                let target = if let Some(rest) = t.strip_prefix("~/") {
-                                    home().join(rest)
-                                } else if t == "~" {
-                                    home()
-                                } else {
-                                    PathBuf::from(t)
-                                };
-                                if target.is_dir() {
-                                    nav = Some(target);
-                                } else {
-                                    self.error = Some(format!("“{t}” is not a folder."));
-                                }
-                            }
-                            self.editing_path = None;
+        let modal =
+            egui::Modal::new(egui::Id::unique("lode-file-dialog")).frame(theme::modal_frame(ctx)).show(ctx, |ui| {
+                ui.set_width(width);
+                ui.horizontal(|ui| {
+                    theme::h2(ui, &self.title);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if theme::close_button(ui, 28.0, "Cancel").clicked() {
+                            outcome = Outcome::Cancel;
                         }
-                    }
-                    None => {
-                        egui::Frame::NONE
-                            .fill(p.input)
-                            .stroke(Stroke::new(1.0, p.border))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(8, 4))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 5.0;
-                                    for (i, (label, target)) in crumbs(&self.dir).into_iter().enumerate() {
-                                        if i > 0 {
-                                            ui.label(RichText::new("›").color(p.muted));
-                                        }
-                                        let last = target.is_none();
-                                        let t = RichText::new(label).color(if last { p.text } else { p.accent });
-                                        if ui.add(egui::Button::new(t).frame(false)).clicked() {
-                                            if let Some(t) = target {
-                                                nav = Some(t);
-                                            }
-                                        }
-                                    }
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if ui
-                                            .add(egui::Button::new(RichText::new("✏").color(p.muted)).frame(false))
-                                            .on_hover_text("Type a location")
-                                            .clicked()
-                                        {
-                                            self.editing_path = Some(self.dir.display().to_string());
-                                        }
-                                    });
-                                });
-                            });
-                    }
-                }
-            });
-
-            ui.horizontal_top(|ui| {
-                // Places.
-                egui::Frame::NONE.inner_margin(Margin::symmetric(0, 2)).show(ui, |ui| {
-                    ui.set_width(170.0);
-                    ui.set_min_height(list_h);
-                    egui::ScrollArea::vertical().id_salt("places").max_height(list_h).show(ui, |ui| {
-                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            let mut device_header = false;
-                            for (name, path, device) in &self.places {
-                                if *device && !device_header {
-                                    device_header = true;
-                                    ui.add_space(6.0);
-                                    ui.label(RichText::new("Devices").size(12.0).color(p.muted));
-                                }
-                                let active = &self.dir == path;
-                                let (rect, resp) =
-                                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
-                                if active {
-                                    ui.painter().rect_filled(
-                                        rect,
-                                        CornerRadius::same(8),
-                                        p.accent.linear_multiply(0.18),
-                                    );
-                                } else if resp.hovered() {
-                                    ui.painter().rect_filled(rect, CornerRadius::same(8), p.card_hover);
-                                }
-                                let color = if active { p.accent } else { p.text };
-                                if *device {
-                                    theme::paint_drive_icon(
-                                        ui.painter(),
-                                        rect.left_center() + Vec2::new(16.0, 0.0),
-                                        color,
-                                    );
-                                } else {
-                                    theme::paint_file_icon(
-                                        ui.painter(),
-                                        rect.left_center() + Vec2::new(16.0, 0.0),
-                                        true,
-                                        if active { p.accent } else { p.gold },
-                                    );
-                                }
-                                ui.painter().text(
-                                    rect.left_center() + Vec2::new(32.0, 0.0),
-                                    egui::Align2::LEFT_CENTER,
-                                    name,
-                                    egui::FontId::proportional(14.0),
-                                    color,
-                                );
-                                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                    nav = Some(path.clone());
-                                }
-                            }
-                        });
+                        theme::checkbox(ui, &mut self.show_hidden, "Hidden files");
                     });
                 });
 
-                // File list.
-                egui::Frame::NONE
-                    .fill(p.input)
-                    .stroke(Stroke::new(1.0, p.border))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::same(6))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.set_height(list_h);
-                        ui.with_layout(Layout::top_down(Align::Min), |ui| match &self.entries {
-                            Err(e) => {
-                                ui.add_space(20.0);
-                                ui.vertical_centered(|ui| ui.label(RichText::new(e.as_str()).color(p.muted)));
+                // Toolbar: back, up, location.
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!self.back.is_empty(), egui::Button::new("⬅")).on_hover_text("Back").clicked() {
+                        go_back = true;
+                    }
+                    let parent = self.dir.parent().map(Path::to_path_buf);
+                    if ui.add_enabled(parent.is_some(), egui::Button::new("⬆")).on_hover_text("Up one folder").clicked()
+                    {
+                        nav = parent;
+                    }
+                    match &mut self.editing_path {
+                        Some(text) => {
+                            let r = ui.add(egui::TextEdit::singleline(text).desired_width(f32::INFINITY));
+                            // Once only: requesting focus every frame starves the window of events.
+                            if std::mem::take(&mut self.focus_path) {
+                                r.request_focus();
                             }
-                            Ok(entries) => {
-                                let shown: Vec<FsEntry> = entries.iter().filter(|e| self.visible(e)).cloned().collect();
-                                if shown.is_empty() {
-                                    ui.add_space(20.0);
-                                    ui.vertical_centered(|ui| {
-                                        ui.label(RichText::new("This folder is empty.").color(p.muted))
-                                    });
+                            if r.lost_focus() {
+                                if ui.input(|i| i.key_pressed(Key::Enter)) {
+                                    let t = text.trim();
+                                    let target = if let Some(rest) = t.strip_prefix("~/") {
+                                        home().join(rest)
+                                    } else if t == "~" {
+                                        home()
+                                    } else {
+                                        PathBuf::from(t)
+                                    };
+                                    if target.is_dir() {
+                                        nav = Some(target);
+                                    } else {
+                                        self.error = Some(format!("“{t}” is not a folder."));
+                                    }
                                 }
-                                let row_h = 28.0;
-                                let multi = matches!(self.kind, Kind::Add { .. });
-                                egui::ScrollArea::vertical().id_salt("files").auto_shrink([false, false]).show_rows(
-                                    ui,
-                                    row_h,
-                                    shown.len(),
-                                    |ui, range| {
-                                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                                            for e in &shown[range] {
-                                                let (rect, resp) = ui.allocate_exact_size(
-                                                    Vec2::new(ui.available_width(), row_h),
-                                                    Sense::click(),
-                                                );
-                                                let sel = self.selected.contains(&e.path);
-                                                let painter = ui.painter();
-                                                if sel {
-                                                    painter.rect_filled(
-                                                        rect,
-                                                        CornerRadius::same(6),
-                                                        p.accent.linear_multiply(0.22),
-                                                    );
-                                                } else if resp.hovered() {
-                                                    painter.rect_filled(rect, CornerRadius::same(6), p.card_hover);
+                                self.editing_path = None;
+                            }
+                        }
+                        None => {
+                            egui::Frame::NONE
+                                .fill(p.input)
+                                .stroke(Stroke::new(1.0, p.border))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(8, 4))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        for (i, (label, target)) in crumbs(&self.dir).into_iter().enumerate() {
+                                            if i > 0 {
+                                                ui.label(RichText::new("›").color(p.muted));
+                                            }
+                                            let last = target.is_none();
+                                            if theme::ghost(ui, &label, if last { p.text } else { p.accent }).clicked()
+                                            {
+                                                if let Some(t) = target {
+                                                    nav = Some(t);
                                                 }
-                                                theme::paint_file_icon(
-                                                    painter,
-                                                    rect.left_center() + Vec2::new(16.0, 0.0),
-                                                    e.is_dir,
-                                                    if e.is_dir { p.gold } else { p.muted },
-                                                );
-                                                let name_w = (rect.width() - 260.0).max(80.0);
-                                                let galley = painter.layout(
-                                                    e.name.clone(),
-                                                    egui::FontId::proportional(14.0),
-                                                    p.text,
-                                                    name_w,
-                                                );
-                                                let pos = rect.left_center() + Vec2::new(32.0, -galley.size().y / 2.0);
-                                                painter
-                                                    .with_clip_rect(egui::Rect::from_min_size(
-                                                        rect.min,
-                                                        Vec2::new(name_w + 30.0, rect.height()),
-                                                    ))
-                                                    .galley(pos, galley, p.text);
-                                                if !e.is_dir {
+                                            }
+                                        }
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if theme::ghost(ui, "✏", p.muted).on_hover_text("Type a location").clicked()
+                                            {
+                                                self.editing_path = Some(self.dir.display().to_string());
+                                                self.focus_path = true;
+                                            }
+                                        });
+                                    });
+                                });
+                        }
+                    }
+                });
+
+                ui.horizontal_top(|ui| {
+                    // Places.
+                    egui::Frame::NONE.inner_margin(Margin::symmetric(0, 2)).show(ui, |ui| {
+                        ui.set_width(170.0);
+                        ui.set_min_height(list_h);
+                        egui::ScrollArea::vertical().id_salt("places").max_height(list_h).show(ui, |ui| {
+                            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                let mut device_header = false;
+                                for (name, path, device) in &self.places {
+                                    if *device && !device_header {
+                                        device_header = true;
+                                        ui.add_space(6.0);
+                                        ui.label(RichText::new("Devices").size(12.0).color(p.muted));
+                                    }
+                                    let active = &self.dir == path;
+                                    let (rect, resp) =
+                                        ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
+                                    if active {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            CornerRadius::same(8),
+                                            p.accent.linear_multiply(0.18),
+                                        );
+                                    } else if resp.hovered() {
+                                        ui.painter().rect_filled(rect, CornerRadius::same(8), p.card_hover);
+                                    }
+                                    let color = if active { p.accent } else { p.text };
+                                    if *device {
+                                        theme::paint_drive_icon(
+                                            ui.painter(),
+                                            rect.left_center() + Vec2::new(16.0, 0.0),
+                                            color,
+                                        );
+                                    } else {
+                                        theme::paint_file_icon(
+                                            ui.painter(),
+                                            rect.left_center() + Vec2::new(16.0, 0.0),
+                                            true,
+                                            if active { p.accent } else { p.gold },
+                                        );
+                                    }
+                                    ui.painter().text(
+                                        rect.left_center() + Vec2::new(32.0, 0.0),
+                                        egui::Align2::LEFT_CENTER,
+                                        name,
+                                        egui::FontId::proportional(14.0),
+                                        color,
+                                    );
+                                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                        nav = Some(path.clone());
+                                    }
+                                }
+                            });
+                        });
+                    });
+
+                    // File list.
+                    egui::Frame::NONE
+                        .fill(p.input)
+                        .stroke(Stroke::new(1.0, p.border))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.set_height(list_h);
+                            ui.with_layout(Layout::top_down(Align::Min), |ui| match &self.entries {
+                                Err(e) => {
+                                    ui.add_space(20.0);
+                                    ui.vertical_centered(|ui| ui.label(RichText::new(e.as_str()).color(p.muted)));
+                                }
+                                Ok(entries) => {
+                                    let shown: Vec<FsEntry> =
+                                        entries.iter().filter(|e| self.visible(e)).cloned().collect();
+                                    if shown.is_empty() {
+                                        ui.add_space(20.0);
+                                        ui.vertical_centered(|ui| {
+                                            ui.label(RichText::new("This folder is empty.").color(p.muted))
+                                        });
+                                    }
+                                    let row_h = 28.0;
+                                    let multi = matches!(self.kind, Kind::Add { .. });
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("files")
+                                        .auto_shrink([false, false])
+                                        .show_rows(ui, row_h, shown.len(), |ui, range| {
+                                            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                                                for e in &shown[range] {
+                                                    let (rect, resp) = ui.allocate_exact_size(
+                                                        Vec2::new(ui.available_width(), row_h),
+                                                        Sense::click(),
+                                                    );
+                                                    let sel = self.selected.contains(&e.path);
+                                                    let painter = ui.painter();
+                                                    if sel {
+                                                        painter.rect_filled(
+                                                            rect,
+                                                            CornerRadius::same(6),
+                                                            p.accent.linear_multiply(0.22),
+                                                        );
+                                                    } else if resp.hovered() {
+                                                        painter.rect_filled(rect, CornerRadius::same(6), p.card_hover);
+                                                    }
+                                                    theme::paint_file_icon(
+                                                        painter,
+                                                        rect.left_center() + Vec2::new(16.0, 0.0),
+                                                        e.is_dir,
+                                                        if e.is_dir { p.gold } else { p.muted },
+                                                    );
+                                                    let name_w = (rect.width() - 260.0).max(80.0);
+                                                    let galley = painter.layout(
+                                                        e.name.clone(),
+                                                        egui::FontId::proportional(14.0),
+                                                        p.text,
+                                                        name_w,
+                                                    );
+                                                    let pos =
+                                                        rect.left_center() + Vec2::new(32.0, -galley.size().y / 2.0);
+                                                    painter
+                                                        .with_clip_rect(egui::Rect::from_min_size(
+                                                            rect.min,
+                                                            Vec2::new(name_w + 30.0, rect.height()),
+                                                        ))
+                                                        .galley(pos, galley, p.text);
+                                                    if !e.is_dir {
+                                                        painter.text(
+                                                            egui::pos2(rect.right() - 150.0, rect.center().y),
+                                                            egui::Align2::RIGHT_CENTER,
+                                                            human(e.size),
+                                                            egui::FontId::proportional(12.5),
+                                                            p.muted,
+                                                        );
+                                                    }
                                                     painter.text(
-                                                        egui::pos2(rect.right() - 150.0, rect.center().y),
+                                                        egui::pos2(rect.right() - 6.0, rect.center().y),
                                                         egui::Align2::RIGHT_CENTER,
-                                                        human(e.size),
+                                                        crate::local_time(e.mtime),
                                                         egui::FontId::proportional(12.5),
                                                         p.muted,
                                                     );
-                                                }
-                                                painter.text(
-                                                    egui::pos2(rect.right() - 6.0, rect.center().y),
-                                                    egui::Align2::RIGHT_CENTER,
-                                                    crate::local_time(e.mtime),
-                                                    egui::FontId::proportional(12.5),
-                                                    p.muted,
-                                                );
-                                                if resp.double_clicked() {
-                                                    if e.is_dir {
-                                                        nav = Some(e.path.clone());
-                                                    } else if matches!(
-                                                        self.kind,
-                                                        Kind::OpenArchive | Kind::OpenFile | Kind::Add { .. }
-                                                    ) {
-                                                        outcome = Outcome::Picked(vec![e.path.clone()]);
-                                                    } else if self.kind == Kind::SaveArchive {
-                                                        self.name = e.name.clone();
-                                                    }
-                                                } else if resp.clicked() {
-                                                    let ctrl = ui.input(|i| i.modifiers.command);
-                                                    if multi && ctrl {
-                                                        if !self.selected.remove(&e.path) {
+                                                    if resp.double_clicked() {
+                                                        if e.is_dir {
+                                                            nav = Some(e.path.clone());
+                                                        } else if matches!(
+                                                            self.kind,
+                                                            Kind::OpenArchive | Kind::OpenFile | Kind::Add { .. }
+                                                        ) {
+                                                            outcome = Outcome::Picked(vec![e.path.clone()]);
+                                                        } else if self.kind == Kind::SaveArchive {
+                                                            self.name = e.name.clone();
+                                                        }
+                                                    } else if resp.clicked() {
+                                                        let ctrl = ui.input(|i| i.modifiers.command);
+                                                        if multi && ctrl {
+                                                            if !self.selected.remove(&e.path) {
+                                                                self.selected.insert(e.path.clone());
+                                                            }
+                                                        } else {
+                                                            self.selected.clear();
                                                             self.selected.insert(e.path.clone());
                                                         }
-                                                    } else {
-                                                        self.selected.clear();
-                                                        self.selected.insert(e.path.clone());
-                                                    }
-                                                    if self.kind == Kind::SaveArchive && !e.is_dir {
-                                                        self.name = e.name.clone();
+                                                        if self.kind == Kind::SaveArchive && !e.is_dir {
+                                                            self.name = e.name.clone();
+                                                        }
                                                     }
                                                 }
-                                            }
+                                            });
                                         });
-                                    },
-                                );
-                            }
+                                }
+                            });
                         });
-                    });
-            });
+                });
 
-            if self.kind == Kind::SaveArchive {
-                ui.horizontal(|ui| {
-                    ui.label("Name");
-                    let r = ui.add(
-                        egui::TextEdit::singleline(&mut self.name)
-                            .hint_text("archive.lode")
-                            .desired_width(f32::INFINITY),
-                    );
-                    if self.focus_name {
-                        r.request_focus();
-                        self.focus_name = false;
-                    }
-                });
-            }
-            if let Some(e) = &self.error {
-                ui.label(RichText::new(e.as_str()).color(p.danger));
-            }
-            ui.horizontal(|ui| {
-                let hint = match &self.kind {
-                    Kind::Add { .. } => "Ctrl+click to select several. Double-click a folder to open it.",
-                    Kind::Folder { .. } => "Open the folder you want, or select one, then confirm.",
-                    _ => "Double-click a folder to open it.",
-                };
-                theme::muted(ui, hint);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let label = self.primary_label();
-                    if theme::primary(ui, &label, self.can_accept()).clicked() {
-                        if let Some(v) = self.accept() {
-                            outcome = Outcome::Picked(v);
+                if self.kind == Kind::SaveArchive {
+                    ui.horizontal(|ui| {
+                        ui.label("Name");
+                        let r = ui.add(
+                            egui::TextEdit::singleline(&mut self.name)
+                                .hint_text("archive.lode")
+                                .desired_width(f32::INFINITY),
+                        );
+                        if self.focus_name {
+                            r.request_focus();
+                            self.focus_name = false;
                         }
-                    }
-                    if theme::secondary(ui, "Cancel").clicked() {
-                        outcome = Outcome::Cancel;
-                    }
+                    });
+                }
+                if let Some(e) = &self.error {
+                    ui.label(RichText::new(e.as_str()).color(p.danger));
+                }
+                ui.horizontal(|ui| {
+                    let hint = match &self.kind {
+                        Kind::Add { .. } => "Ctrl+click to select several. Double-click a folder to open it.",
+                        Kind::Folder { .. } => "Open the folder you want, or select one, then confirm.",
+                        _ => "Double-click a folder to open it.",
+                    };
+                    theme::muted(ui, hint);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let label = self.primary_label();
+                        if theme::primary(ui, &label, self.can_accept()).clicked() {
+                            if let Some(v) = self.accept() {
+                                outcome = Outcome::Picked(v);
+                            }
+                        }
+                        if theme::secondary(ui, "Cancel").clicked() {
+                            outcome = Outcome::Cancel;
+                        }
+                    });
                 });
             });
-        });
 
         if modal.should_close() && matches!(outcome, Outcome::Open) {
             outcome = Outcome::Cancel; // Escape or click outside

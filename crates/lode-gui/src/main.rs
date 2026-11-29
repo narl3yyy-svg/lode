@@ -15,6 +15,7 @@ mod config;
 mod filedialog;
 mod integrate;
 mod jobs;
+mod placement;
 mod theme;
 mod wizard;
 
@@ -210,10 +211,20 @@ fn run(launch: Launch, renderer: eframe::Renderer) -> eframe::Result {
     if let Some(icon) = window_icon() {
         viewport = viewport.with_icon(icon);
     }
+    // Open on the monitor where Lode was last used (X11 lets apps place
+    // their windows; on native Wayland the compositor decides).
+    let mut centered = true;
+    if use_x11() {
+        let main = !compact && !matches!(launch, Launch::ExtractTo(_));
+        if let Some((pos, inner)) = placement::place(&placement::load(), size.into(), min.into(), main) {
+            viewport = viewport.with_position(pos).with_inner_size(inner);
+            centered = false;
+        }
+    }
     let mut options = eframe::NativeOptions {
         viewport,
         renderer,
-        centered: true,
+        centered,
         // See theme::add_script_fallbacks.
         system_font_fallback: false,
         ..Default::default()

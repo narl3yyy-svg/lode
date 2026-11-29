@@ -353,7 +353,7 @@ Found a security issue? Please see [SECURITY.md](SECURITY.md).
 
 ## Status and versioning
 
-Lode is at **0.3.0**. Version 0.2 added the desktop app; 0.3 opens other archive formats. The on-disk format is **version 1** and
+Lode is at **0.3.1**. Version 0.2 added the desktop app; 0.3 opens other archive formats. The on-disk format is **version 1** and
 fully documented. Format changes before 1.0 will remain readable by newer releases or come
 with a migration path. See [CHANGELOG.md](CHANGELOG.md).
 
