@@ -11,58 +11,74 @@ env:
 
 jobs:
   test:
-    name: Test (${{ matrix.toolchain }})
+    name: Test
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        toolchain: [stable, "1.85"]
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ matrix.toolchain }}
-          components: clippy, rustfmt
+      # rust-toolchain.toml pins the Rust release; rustup installs it.
+      - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: Format
-        if: matrix.toolchain == 'stable'
         run: cargo fmt --all --check
       - name: Clippy
-        if: matrix.toolchain == 'stable'
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy (screenshot test hook)
+        run: cargo clippy -p lode-gui --features screenshot -- -D warnings
       - name: Test
-        if: matrix.toolchain == 'stable'
         run: cargo test --workspace
-      - name: Build (minimum supported Rust)
-        if: matrix.toolchain != 'stable'
-        # The desktop app needs Rust 1.95 (egui); the library and CLI keep 1.85.
-        run: cargo build --locked -p lode-core -p lode-cli
       - name: Build without FUSE
         run: cargo build -p lode-cli --no-default-features
-      - name: Clippy (screenshot test hook)
-        if: matrix.toolchain == 'stable'
-        run: cargo clippy -p lode-gui --features screenshot -- -D warnings
+      - name: Library and CLI have no dependencies
+        run: |
+          test "$(cargo tree -p lode-core -e normal,build --prefix none | wc -l)" -eq 1
+          test "$(cargo tree -p lode-cli -e normal,build --prefix none | sort -u | wc -l)" -eq 2
+
+  msrv:
+    name: Minimum supported Rust (library and CLI)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.85 --profile minimal
+      - run: cargo +1.85 build --locked -p lode-core -p lode-cli
+
+  offline:
+    name: Build from the offline source bundle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: scripts/source-bundle.sh
+      - name: Build and test without network access to crates.io
+        run: |
+          mkdir /tmp/bundle /tmp/empty-cargo-home
+          tar -xJf dist/lode-*-source.tar.xz -C /tmp/bundle
+          cd /tmp/bundle/lode-*-source
+          CARGO_HOME=/tmp/empty-cargo-home cargo build --release --offline --locked
+          CARGO_HOME=/tmp/empty-cargo-home cargo test --offline --locked --workspace
 
   release:
-    name: Release binary
+    name: Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: test
+    needs: [test, msrv, offline]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-unknown-linux-musl
-      - run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - run: cargo build --release --locked -p lode-cli --target x86_64-unknown-linux-musl
-      - run: |
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: rustup target add x86_64-unknown-linux-musl
+      - name: Static command-line binary
+        run: |
+          cargo build --release --locked -p lode-cli --target x86_64-unknown-linux-musl
           cd target/x86_64-unknown-linux-musl/release
           tar czf lode-${GITHUB_REF_NAME}-x86_64-linux.tar.gz lode
           sha256sum lode-${GITHUB_REF_NAME}-x86_64-linux.tar.gz > lode-${GITHUB_REF_NAME}-x86_64-linux.tar.gz.sha256
+      - name: Offline source bundle
+        run: scripts/source-bundle.sh
       - uses: softprops/action-gh-release@v2
         with:
           files: |
             target/x86_64-unknown-linux-musl/release/lode-*.tar.gz
             target/x86_64-unknown-linux-musl/release/lode-*.sha256
+            dist/lode-*-source.tar.xz
+            dist/lode-*-source.tar.xz.sha256
