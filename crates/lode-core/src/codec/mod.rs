@@ -122,6 +122,21 @@ fn zstd_decompress(data: &[u8], raw_len: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Decode a whole zstd stream (one or more frames, skippable frames
+/// allowed), refusing to produce more than `limit` bytes.
+pub fn zstd_decode_frames(data: &[u8], limit: usize) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    zstd::stream::read::Decoder::new(data)?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| Error::corrupt(format!("zstd: {e}")))?;
+    if out.len() > limit {
+        return Err(Error::corrupt("zstd: output larger than allowed"));
+    }
+    Ok(out)
+}
+
 // ---------------------------------------------------------------------------
 // Block encode / decode
 
