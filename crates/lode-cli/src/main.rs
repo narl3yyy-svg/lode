@@ -1,5 +1,9 @@
 //! `lode` — command-line interface.
 
+mod args;
+mod err;
+#[cfg(feature = "mount")]
+mod fuse;
 #[cfg(feature = "mount")]
 mod mount;
 mod ui;
@@ -10,9 +14,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use anyhow::{bail, Context, Result};
-use clap::{Args, Parser, Subcommand, ValueEnum};
-use zeroize::Zeroizing;
+use lode::zeroize::Zeroizing;
 
 use lode::catalog::{Entry, Kind};
 use lode::codec::{CodecSettings, Mode};
@@ -22,302 +24,576 @@ use lode::reader::Archive;
 use lode::scan::{Glob, ScanOptions};
 use lode::writer::{Output, Progress, WriteOptions};
 
+use args::{flag, opt, Command, Matches, Pos};
+use err::{anyhow, bail, Context, Result};
 use ui::{human, parse_size, Meter};
 
-#[derive(Parser)]
-#[command(
-    name = "lode",
-    version,
-    about = "Deduplicating, self-healing, encrypted archives for Linux",
-    long_about = "Lode creates archives that deduplicate data, pick the best compressor for \
+const ABOUT: &str = "Deduplicating, self-healing, encrypted archives for Linux";
+const LONG_ABOUT: &str = "Lode creates archives that deduplicate data, pick the best compressor for \
 each kind of content, encrypt everything (file names included), and carry Reed-Solomon \
-recovery data so damaged archives can be repaired.",
-    after_help = "Examples:\n  lode c photos.lode ~/Pictures\n  lode x photos.lode -C restore/\n  \
+recovery data so damaged archives can be repaired.";
+const EXAMPLES: &str = "Examples:\n  lode c photos.lode ~/Pictures\n  lode x photos.lode -C restore/\n  \
 lode c -e --smallest secret.lode notes/\n  lode a --snapshot backup.lode ~/   (incremental backup)\n  \
-lode t backup.lode                (verify everything)"
-)]
-struct Cli {
-    /// Suppress progress output.
-    #[arg(short, long, global = true)]
-    quiet: bool,
-    #[command(subcommand)]
-    cmd: Cmd,
-}
+lode t backup.lode                (verify everything)";
 
-#[derive(Subcommand)]
 enum Cmd {
-    /// Create a new archive.
-    #[command(visible_alias = "c")]
     Create(CreateArgs),
-    /// Extract files from an archive (.lode, or zip, 7z, rar, tar.*, iso, ... via libarchive).
-    #[command(visible_alias = "x")]
     Extract(ExtractArgs),
-    /// List archive contents (.lode or other formats).
-    #[command(visible_aliases = ["l", "ls"])]
     List(ListArgs),
-    /// Add files to an archive as a new generation (with deduplication).
-    #[command(visible_alias = "a")]
     Append(AppendArgs),
-    /// Show archive information and statistics.
-    #[command(visible_alias = "i")]
     Info(InfoArgs),
-    /// Verify archive integrity (recovery data, checksums, decryption, content).
-    #[command(visible_aliases = ["t", "test"])]
     Verify(VerifyArgs),
-    /// Repair damage in place using the recovery data.
     Repair(RepairArgs),
-    /// Recover whatever survives from a badly damaged archive.
     Salvage(SalvageArgs),
-    /// Add or replace recovery data.
     Protect(ProtectArgs),
-    /// Write a file from the archive to standard output.
     Cat(CatArgs),
-    /// Mount an archive read-only (FUSE) to browse it without extracting.
     #[cfg(feature = "mount")]
     Mount(MountArgs),
-    /// Generate a key pair for public-key encryption.
     Keygen(KeygenArgs),
 }
 
-#[derive(Copy, Clone, ValueEnum)]
+#[derive(Copy, Clone)]
 enum ModeArg {
     Fast,
     Balanced,
     Smallest,
 }
 
-#[derive(Args, Clone)]
+#[derive(Clone)]
 struct KeyArgs {
-    /// Read the password from the first line of FILE instead of prompting.
-    #[arg(long, value_name = "FILE")]
     password_file: Option<PathBuf>,
-    /// Private key file for archives encrypted to a public key: a Lode key
-    /// file or an OpenSSH ed25519 private key (asks for its passphrase).
-    #[arg(short = 'i', long, value_name = "FILE")]
     identity: Vec<PathBuf>,
 }
 
-#[derive(Args, Clone)]
+#[derive(Clone)]
 struct WriteArgs {
-    /// Compression mode.
-    #[arg(short, long, value_enum, default_value = "balanced")]
     mode: ModeArg,
-    /// Shortcut for --mode fast.
-    #[arg(long, conflicts_with_all = ["mode", "smallest"])]
     fast: bool,
-    /// Shortcut for --mode smallest (slow; context mixing on text).
-    #[arg(long, conflicts_with = "mode")]
     smallest: bool,
-    /// Explicit zstd level 1-22 (overrides the mode's level).
-    #[arg(long, value_parser = clap::value_parser!(i32).range(1..=22))]
     level: Option<i32>,
-    /// Recovery data in percent of the archive size (0 disables).
-    #[arg(short, long, default_value = "3", value_name = "PCT")]
     recovery: f64,
-    /// Exclude files matching GLOB (repeatable; `*.o`, `target/`, `src/**/gen`).
-    #[arg(short = 'x', long, value_name = "GLOB")]
     exclude: Vec<String>,
-    /// Stay on the file system of each input.
-    #[arg(long)]
     one_file_system: bool,
-    /// Do not store extended attributes, ACLs or SELinux labels.
-    #[arg(long)]
     no_xattrs: bool,
-    /// Worker threads (default: all CPUs).
-    #[arg(short = 'T', long, default_value = "0")]
     threads: usize,
-    /// Memory budget for compression, e.g. 2G.
-    #[arg(long, default_value = "2G", value_parser = parse_size)]
     memory: u64,
-    /// Average chunk size for deduplication (power of two), e.g. 256K.
-    #[arg(long, default_value = "256K", value_parser = parse_size)]
     chunk_size: u64,
-    /// Solid block size, e.g. 16M (default depends on mode).
-    #[arg(long, value_parser = parse_size)]
     block_size: Option<u64>,
-    /// A free-form label stored with this generation.
-    #[arg(long, default_value = "")]
     label: String,
 }
 
-#[derive(Args)]
 struct CreateArgs {
-    /// Archive to create ("-" writes to standard output).
     archive: PathBuf,
-    /// Files and directories to add.
-    #[arg(required = true)]
     paths: Vec<PathBuf>,
-    #[command(flatten)]
     write: WriteArgs,
-    /// Encrypt with a password (prompted, or from --password-file).
-    #[arg(short, long)]
     encrypt: bool,
-    /// Read the password from the first line of FILE.
-    #[arg(long, value_name = "FILE")]
     password_file: Option<PathBuf>,
-    /// Encrypt to this public key: a lodepk1… key, an "ssh-ed25519 AAAA…"
-    /// key, or a file holding them such as laptop_ed25519.pub
-    /// (repeatable). Combines with --encrypt: any one of them opens it.
-    #[arg(short = 'R', long, value_name = "PUBKEY")]
     recipient: Vec<String>,
-    /// Argon2id memory cost in MiB.
-    #[arg(long, default_value = "256", value_name = "MIB")]
     kdf_memory: u32,
-    /// Overwrite the archive if it exists.
-    #[arg(short, long)]
     force: bool,
 }
 
-#[derive(Args)]
 struct AppendArgs {
     archive: PathBuf,
-    #[arg(required = true)]
     paths: Vec<PathBuf>,
-    /// Make the new generation a complete snapshot (backup mode): the latest
-    /// view shows only what is in PATHS now; older generations keep the rest.
-    #[arg(short, long)]
     snapshot: bool,
-    /// Re-read every file even when size, times and inode are unchanged.
-    #[arg(long)]
     rehash: bool,
-    #[command(flatten)]
     write: WriteArgs,
-    #[command(flatten)]
     keys: KeyArgs,
 }
 
-#[derive(Args)]
 struct ExtractArgs {
     archive: PathBuf,
-    /// Only extract these paths (directories include their contents) or globs.
     patterns: Vec<String>,
-    /// Destination directory.
-    #[arg(short = 'C', long, default_value = ".")]
     dest: PathBuf,
-    /// Replace existing files.
-    #[arg(long, conflicts_with = "skip_existing")]
     overwrite: bool,
-    /// Keep existing files and skip them.
-    #[arg(long)]
     skip_existing: bool,
-    /// Extract the state as of this generation.
-    #[arg(short, long)]
     generation: Option<u64>,
-    /// Restore owners even when not root (default only as root).
-    #[arg(long, conflicts_with = "no_same_owner")]
     same_owner: bool,
-    /// Never restore owners.
-    #[arg(long)]
     no_same_owner: bool,
-    /// Do not restore extended attributes.
-    #[arg(long)]
     no_xattrs: bool,
-    #[arg(short = 'T', long, default_value = "0")]
     threads: usize,
-    #[command(flatten)]
     keys: KeyArgs,
 }
 
-#[derive(Args)]
 struct ListArgs {
     archive: PathBuf,
     patterns: Vec<String>,
-    /// Long format (permissions, owner, size, date).
-    #[arg(short, long)]
     long: bool,
-    #[arg(short, long)]
     generation: Option<u64>,
-    #[command(flatten)]
     keys: KeyArgs,
 }
 
-#[derive(Args)]
 struct InfoArgs {
     archive: PathBuf,
-    #[command(flatten)]
     keys: KeyArgs,
 }
 
-#[derive(Args)]
 struct VerifyArgs {
     archive: PathBuf,
-    /// Only check the recovery data and checksums (no key needed, fast).
-    #[arg(long)]
     physical: bool,
-    #[command(flatten)]
     keys: KeyArgs,
 }
 
-#[derive(Args)]
 struct RepairArgs {
     archive: PathBuf,
 }
 
-#[derive(Args)]
 struct SalvageArgs {
     archive: PathBuf,
-    #[arg(short = 'C', long)]
     dest: PathBuf,
-    #[arg(short, long)]
     generation: Option<u64>,
-    #[command(flatten)]
     keys: KeyArgs,
 }
 
-#[derive(Args)]
 struct ProtectArgs {
     archive: PathBuf,
-    #[arg(short, long, default_value = "3", value_name = "PCT")]
     recovery: f64,
 }
 
-#[derive(Args)]
 struct CatArgs {
     archive: PathBuf,
     path: String,
-    #[arg(short, long)]
     generation: Option<u64>,
-    #[command(flatten)]
     keys: KeyArgs,
 }
 
 #[cfg(feature = "mount")]
-#[derive(Args)]
 struct MountArgs {
     archive: PathBuf,
-    /// Empty directory to mount on.
     mountpoint: PathBuf,
-    #[arg(short, long)]
     generation: Option<u64>,
-    #[command(flatten)]
     keys: KeyArgs,
 }
 
-#[derive(Args)]
 struct KeygenArgs {
-    /// Write the secret key to FILE (mode 0600) instead of standard output.
-    #[arg(short, long)]
     output: Option<PathBuf>,
+}
+
+// ---------------------------------------------------------------------------
+// Command-line definitions
+
+const fn pos(name: &'static str, required: bool, repeat: bool, help: &'static str) -> Pos {
+    Pos { name, required, repeat, help }
+}
+
+fn key_options() -> Vec<args::Opt> {
+    vec![
+        opt(None, "password-file", "FILE", "Read the password from the first line of FILE instead of prompting"),
+        opt(
+            Some('i'),
+            "identity",
+            "FILE",
+            "Private key file for archives encrypted to a public key: a Lode key file or an OpenSSH ed25519 \
+             private key (asks for its passphrase)",
+        ),
+    ]
+}
+
+fn write_options_spec() -> Vec<args::Opt> {
+    vec![
+        opt(Some('m'), "mode", "MODE", "Compression mode: fast, balanced (default) or smallest"),
+        flag(None, "fast", "Shortcut for --mode fast"),
+        flag(None, "smallest", "Shortcut for --mode smallest (slow; context mixing on text)"),
+        opt(None, "level", "LEVEL", "Explicit zstd level 1-22 (overrides the mode's level)"),
+        opt(Some('r'), "recovery", "PCT", "Recovery data in percent of the archive size, 0 disables (default 3)"),
+        opt(Some('x'), "exclude", "GLOB", "Exclude files matching GLOB (repeatable; `*.o`, `target/`, `src/**/gen`)"),
+        flag(None, "one-file-system", "Stay on the file system of each input"),
+        flag(None, "no-xattrs", "Do not store extended attributes, ACLs or SELinux labels"),
+        opt(Some('T'), "threads", "N", "Worker threads (default: all CPUs)"),
+        opt(None, "memory", "SIZE", "Memory budget for compression, e.g. 2G (default 2G)"),
+        opt(None, "chunk-size", "SIZE", "Average chunk size for deduplication (power of two), e.g. 256K (default)"),
+        opt(None, "block-size", "SIZE", "Solid block size, e.g. 16M (default depends on mode)"),
+        opt(None, "label", "TEXT", "A free-form label stored with this generation"),
+    ]
+}
+
+fn generation_opt() -> args::Opt {
+    opt(Some('g'), "generation", "N", "Use the state as of this generation")
+}
+
+fn commands() -> Vec<Command> {
+    let with = |mut v: Vec<args::Opt>, more: Vec<args::Opt>| {
+        v.extend(more);
+        v.extend(args::global_options());
+        v
+    };
+    let mut list = vec![
+        Command {
+            name: "create",
+            aliases: &["c"],
+            about: "Create a new archive.",
+            positionals: vec![
+                pos("archive", true, false, "Archive to create (\"-\" writes to standard output)"),
+                pos("paths", true, true, "Files and directories to add"),
+            ],
+            options: with(
+                write_options_spec(),
+                vec![
+                    flag(Some('e'), "encrypt", "Encrypt with a password (prompted, or from --password-file)"),
+                    opt(None, "password-file", "FILE", "Read the password from the first line of FILE"),
+                    opt(
+                        Some('R'),
+                        "recipient",
+                        "PUBKEY",
+                        "Encrypt to this public key: a lodepk1... key, an \"ssh-ed25519 AAAA...\" key, or a file \
+                         holding them such as laptop_ed25519.pub (repeatable). Combines with --encrypt: any one of \
+                         them opens it",
+                    ),
+                    opt(None, "kdf-memory", "MIB", "Argon2id memory cost in MiB (default 256)"),
+                    flag(Some('f'), "force", "Overwrite the archive if it exists"),
+                ],
+            ),
+        },
+        Command {
+            name: "extract",
+            aliases: &["x"],
+            about: "Extract files from an archive (.lode, or zip, 7z, rar, tar.*, iso, ... via libarchive).",
+            positionals: vec![
+                pos("archive", true, false, "The archive"),
+                pos("patterns", false, true, "Only extract these paths (directories include their contents) or globs"),
+            ],
+            options: with(
+                vec![
+                    opt(Some('C'), "dest", "DEST", "Destination directory (default .)"),
+                    flag(None, "overwrite", "Replace existing files"),
+                    flag(None, "skip-existing", "Keep existing files and skip them"),
+                    generation_opt(),
+                    flag(None, "same-owner", "Restore owners even when not root (default only as root)"),
+                    flag(None, "no-same-owner", "Never restore owners"),
+                    flag(None, "no-xattrs", "Do not restore extended attributes"),
+                    opt(Some('T'), "threads", "N", "Worker threads (default: all CPUs)"),
+                ],
+                key_options(),
+            ),
+        },
+        Command {
+            name: "list",
+            aliases: &["l", "ls"],
+            about: "List archive contents (.lode or other formats).",
+            positionals: vec![
+                pos("archive", true, false, "The archive"),
+                pos("patterns", false, true, "Only list these paths or globs"),
+            ],
+            options: with(
+                vec![flag(Some('l'), "long", "Long format (permissions, owner, size, date)"), generation_opt()],
+                key_options(),
+            ),
+        },
+        Command {
+            name: "append",
+            aliases: &["a"],
+            about: "Add files to an archive as a new generation (with deduplication).",
+            positionals: vec![
+                pos("archive", true, false, "The archive"),
+                pos("paths", true, true, "Files and directories to add"),
+            ],
+            options: with(write_options_spec(), {
+                let mut v = vec![
+                    flag(
+                        Some('s'),
+                        "snapshot",
+                        "Make the new generation a complete snapshot (backup mode): the latest view shows only \
+                             what is in PATHS now; older generations keep the rest",
+                    ),
+                    flag(None, "rehash", "Re-read every file even when size, times and inode are unchanged"),
+                ];
+                v.extend(key_options());
+                v
+            }),
+        },
+        Command {
+            name: "info",
+            aliases: &["i"],
+            about: "Show archive information and statistics.",
+            positionals: vec![pos("archive", true, false, "The archive")],
+            options: with(key_options(), vec![]),
+        },
+        Command {
+            name: "verify",
+            aliases: &["t", "test"],
+            about: "Verify archive integrity (recovery data, checksums, decryption, content).",
+            positionals: vec![pos("archive", true, false, "The archive")],
+            options: with(
+                vec![flag(None, "physical", "Only check the recovery data and checksums (no key needed, fast)")],
+                key_options(),
+            ),
+        },
+        Command {
+            name: "repair",
+            aliases: &[],
+            about: "Repair damage in place using the recovery data.",
+            positionals: vec![pos("archive", true, false, "The archive")],
+            options: with(vec![], vec![]),
+        },
+        Command {
+            name: "salvage",
+            aliases: &[],
+            about: "Recover whatever survives from a badly damaged archive.",
+            positionals: vec![pos("archive", true, false, "The archive")],
+            options: with(
+                vec![opt(Some('C'), "dest", "DEST", "Destination directory (required)"), generation_opt()],
+                key_options(),
+            ),
+        },
+        Command {
+            name: "protect",
+            aliases: &[],
+            about: "Add or replace recovery data.",
+            positionals: vec![pos("archive", true, false, "The archive")],
+            options: with(vec![opt(Some('r'), "recovery", "PCT", "Recovery data in percent (default 3)")], vec![]),
+        },
+        Command {
+            name: "cat",
+            aliases: &[],
+            about: "Write a file from the archive to standard output.",
+            positionals: vec![
+                pos("archive", true, false, "The archive"),
+                pos("path", true, false, "Path inside the archive"),
+            ],
+            options: with(vec![generation_opt()], key_options()),
+        },
+    ];
+    #[cfg(feature = "mount")]
+    list.push(Command {
+        name: "mount",
+        aliases: &[],
+        about: "Mount an archive read-only (FUSE) to browse it without extracting.",
+        positionals: vec![
+            pos("archive", true, false, "The archive"),
+            pos("mountpoint", true, false, "Empty directory to mount on"),
+        ],
+        options: with(vec![generation_opt()], key_options()),
+    });
+    list.push(Command {
+        name: "keygen",
+        aliases: &[],
+        about: "Generate a key pair for public-key encryption.",
+        positionals: vec![],
+        options: with(
+            vec![opt(
+                Some('o'),
+                "output",
+                "FILE",
+                "Write the secret key to FILE (mode 0600) instead of standard output",
+            )],
+            vec![],
+        ),
+    });
+    list
+}
+
+fn top_help() -> String {
+    let mut h =
+        format!("{ABOUT}\n\n{}\n\nUsage: lode [OPTIONS] <COMMAND>\n\nCommands:\n", args::wrap(LONG_ABOUT, 0, 100));
+    for c in commands() {
+        let name =
+            if c.aliases.is_empty() { c.name.to_string() } else { format!("{} ({})", c.name, c.aliases.join(", ")) };
+        h += &format!("  {name:<20}{}\n", args::wrap(c.about, 22, 100));
+    }
+    h += "\nOptions:\n  -q, --quiet         Suppress progress output\n  -h, --help          Print help (lode COMMAND --help for a command)\n  -V, --version       Print the version\n\n";
+    h += EXAMPLES;
+    h += "\n";
+    h
+}
+
+fn number<T: std::str::FromStr>(m: &Matches, name: &str, default: T) -> Result<T> {
+    match m.value(name) {
+        None => Ok(default),
+        Some(v) => v.parse().map_err(|_| anyhow!("invalid value '{v}' for --{name}")),
+    }
+}
+
+fn optional<T: std::str::FromStr>(m: &Matches, name: &str) -> Result<Option<T>> {
+    m.value(name).map(|v| v.parse().map_err(|_| anyhow!("invalid value '{v}' for --{name}"))).transpose()
+}
+
+fn size(m: &Matches, name: &str) -> Result<Option<u64>> {
+    m.value(name).map(|v| parse_size(v).map_err(|e| anyhow!("invalid value '{v}' for --{name}: {e}"))).transpose()
+}
+
+fn conflict(m: &Matches, a: &str, b: &str) -> Result<()> {
+    let set = |n: &str| m.flag(n) || m.has(n);
+    if set(a) && set(b) {
+        bail!("--{a} cannot be used with --{b}");
+    }
+    Ok(())
+}
+
+fn path(m: &Matches, name: &str) -> PathBuf {
+    PathBuf::from(m.positional(name).unwrap_or_default())
+}
+
+fn paths(m: &Matches, name: &str) -> Vec<PathBuf> {
+    m.positionals(name).iter().map(PathBuf::from).collect()
+}
+
+fn key_args(m: &Matches) -> KeyArgs {
+    KeyArgs {
+        password_file: m.value("password-file").map(PathBuf::from),
+        identity: m.values("identity").iter().map(PathBuf::from).collect(),
+    }
+}
+
+fn write_args(m: &Matches) -> Result<WriteArgs> {
+    conflict(m, "fast", "mode")?;
+    conflict(m, "fast", "smallest")?;
+    conflict(m, "smallest", "mode")?;
+    let mode = match m.value("mode").unwrap_or("balanced") {
+        "fast" => ModeArg::Fast,
+        "balanced" => ModeArg::Balanced,
+        "smallest" => ModeArg::Smallest,
+        v => bail!("invalid mode '{v}' (fast, balanced or smallest)"),
+    };
+    let level = optional::<i32>(m, "level")?;
+    if level.is_some_and(|l| !(1..=22).contains(&l)) {
+        bail!("--level must be between 1 and 22");
+    }
+    Ok(WriteArgs {
+        mode,
+        fast: m.flag("fast"),
+        smallest: m.flag("smallest"),
+        level,
+        recovery: number(m, "recovery", 3.0)?,
+        exclude: m.values("exclude").to_vec(),
+        one_file_system: m.flag("one-file-system"),
+        no_xattrs: m.flag("no-xattrs"),
+        threads: number(m, "threads", 0)?,
+        memory: size(m, "memory")?.unwrap_or(2 << 30),
+        chunk_size: size(m, "chunk-size")?.unwrap_or(256 << 10),
+        block_size: size(m, "block-size")?,
+        label: m.value("label").unwrap_or_default().to_string(),
+    })
+}
+
+/// Parse the command line. `Ok(None)` when help or the version was printed.
+fn parse_cli() -> Result<Option<(bool, Cmd)>> {
+    let argv: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    let mut quiet = false;
+    let mut rest = argv.as_slice();
+    // Global options before the command.
+    while let Some(first) = rest.first() {
+        match first.as_str() {
+            "-q" | "--quiet" => quiet = true,
+            "-h" | "--help" | "help" => {
+                print!("{}", top_help());
+                return Ok(None);
+            }
+            "-V" | "--version" => {
+                println!("lode {}", env!("CARGO_PKG_VERSION"));
+                return Ok(None);
+            }
+            _ => break,
+        }
+        rest = &rest[1..];
+    }
+    let Some(name) = rest.first() else {
+        eprint!("{}", top_help());
+        bail!("no command given");
+    };
+    let cmds = commands();
+    let Some(spec) = cmds.iter().find(|c| c.name == name || c.aliases.contains(&name.as_str())) else {
+        bail!("unknown command '{name}' (see lode --help)");
+    };
+    let m = spec.parse(&rest[1..]).map_err(|e| {
+        anyhow!("{e}\n\nUsage: {}\nFor more information, try 'lode {} --help'.", spec.usage(), spec.name)
+    })?;
+    if m.flag("help") {
+        print!("{}", spec.help());
+        return Ok(None);
+    }
+    if m.flag("version") {
+        println!("lode {}", env!("CARGO_PKG_VERSION"));
+        return Ok(None);
+    }
+    quiet |= m.flag("quiet");
+    let cmd = match spec.name {
+        "create" => Cmd::Create(CreateArgs {
+            archive: path(&m, "archive"),
+            paths: paths(&m, "paths"),
+            write: write_args(&m)?,
+            encrypt: m.flag("encrypt"),
+            password_file: m.value("password-file").map(PathBuf::from),
+            recipient: m.values("recipient").to_vec(),
+            kdf_memory: number(&m, "kdf-memory", 256)?,
+            force: m.flag("force"),
+        }),
+        "extract" => {
+            conflict(&m, "overwrite", "skip-existing")?;
+            conflict(&m, "same-owner", "no-same-owner")?;
+            Cmd::Extract(ExtractArgs {
+                archive: path(&m, "archive"),
+                patterns: m.positionals("patterns").to_vec(),
+                dest: PathBuf::from(m.value("dest").unwrap_or(".")),
+                overwrite: m.flag("overwrite"),
+                skip_existing: m.flag("skip-existing"),
+                generation: optional(&m, "generation")?,
+                same_owner: m.flag("same-owner"),
+                no_same_owner: m.flag("no-same-owner"),
+                no_xattrs: m.flag("no-xattrs"),
+                threads: number(&m, "threads", 0)?,
+                keys: key_args(&m),
+            })
+        }
+        "list" => Cmd::List(ListArgs {
+            archive: path(&m, "archive"),
+            patterns: m.positionals("patterns").to_vec(),
+            long: m.flag("long"),
+            generation: optional(&m, "generation")?,
+            keys: key_args(&m),
+        }),
+        "append" => Cmd::Append(AppendArgs {
+            archive: path(&m, "archive"),
+            paths: paths(&m, "paths"),
+            snapshot: m.flag("snapshot"),
+            rehash: m.flag("rehash"),
+            write: write_args(&m)?,
+            keys: key_args(&m),
+        }),
+        "info" => Cmd::Info(InfoArgs { archive: path(&m, "archive"), keys: key_args(&m) }),
+        "verify" => {
+            Cmd::Verify(VerifyArgs { archive: path(&m, "archive"), physical: m.flag("physical"), keys: key_args(&m) })
+        }
+        "repair" => Cmd::Repair(RepairArgs { archive: path(&m, "archive") }),
+        "salvage" => Cmd::Salvage(SalvageArgs {
+            archive: path(&m, "archive"),
+            dest: PathBuf::from(m.value("dest").context("salvage needs a destination: -C DIR")?),
+            generation: optional(&m, "generation")?,
+            keys: key_args(&m),
+        }),
+        "protect" => Cmd::Protect(ProtectArgs { archive: path(&m, "archive"), recovery: number(&m, "recovery", 3.0)? }),
+        "cat" => Cmd::Cat(CatArgs {
+            archive: path(&m, "archive"),
+            path: m.positional("path").unwrap_or_default().to_string(),
+            generation: optional(&m, "generation")?,
+            keys: key_args(&m),
+        }),
+        #[cfg(feature = "mount")]
+        "mount" => Cmd::Mount(MountArgs {
+            archive: path(&m, "archive"),
+            mountpoint: path(&m, "mountpoint"),
+            generation: optional(&m, "generation")?,
+            keys: key_args(&m),
+        }),
+        _ => Cmd::Keygen(KeygenArgs { output: m.value("output").map(PathBuf::from) }),
+    };
+    Ok(Some((quiet, cmd)))
 }
 
 // ---------------------------------------------------------------------------
 
 static CANCEL: AtomicBool = AtomicBool::new(false);
 
-extern "C" fn on_sigint(_: libc::c_int) {
+extern "C" fn on_sigint(_: std::ffi::c_int) {
     if CANCEL.swap(true, Ordering::SeqCst) {
         // Second Ctrl-C: leave immediately.
-        // SAFETY: _exit is async-signal-safe.
-        unsafe { libc::_exit(130) };
+        lode::sys::exit_now(130);
     }
 }
 
 fn install_signal_handler() -> Arc<AtomicBool> {
-    // SAFETY: the handler only touches an atomic and calls _exit.
-    unsafe {
-        libc::signal(libc::SIGINT, on_sigint as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGTERM, on_sigint as *const () as libc::sighandler_t);
-    }
+    // The handler only touches an atomic and calls _exit.
+    lode::sys::on_interrupt(on_sigint);
     let flag = Arc::new(AtomicBool::new(false));
     let f = Arc::clone(&flag);
     std::thread::spawn(move || loop {
@@ -341,8 +617,7 @@ fn read_password_file(p: &Path) -> Result<Zeroizing<Vec<u8>>> {
 }
 
 fn prompt_password(prompt: &str) -> Result<Zeroizing<Vec<u8>>> {
-    let pw = Zeroizing::new(rpassword::prompt_password(prompt).context("reading password")?);
-    Ok(Zeroizing::new(pw.as_bytes().to_vec()))
+    ui::read_password(prompt).context("reading password")
 }
 
 fn new_password(file: &Option<PathBuf>) -> Result<Zeroizing<Vec<u8>>> {
@@ -373,7 +648,7 @@ fn load_identity(path: &Path) -> Result<SecretKey> {
         Err(lode::Error::KeyLocked) => {
             let pass = prompt_password(&format!("Passphrase for {}: ", path.display()))?;
             SecretKey::parse_file_with_passphrase(&text, Some(&pass)).map_err(|e| match e {
-                lode::Error::WrongKey => anyhow::anyhow!("wrong passphrase for {}", path.display()),
+                lode::Error::WrongKey => anyhow!("wrong passphrase for {}", path.display()),
                 e => e.into(),
             })
         }
@@ -728,7 +1003,9 @@ fn cmd_list(a: ListArgs) -> Result<()> {
         if a.long {
             let size = match e.kind() {
                 Kind::File => e.size.to_string(),
-                Kind::CharDevice | Kind::BlockDevice => format!("{},{}", libc::major(e.rdev), libc::minor(e.rdev)),
+                Kind::CharDevice | Kind::BlockDevice => {
+                    format!("{},{}", lode::sys::major(e.rdev), lode::sys::minor(e.rdev))
+                }
                 _ => "0".into(),
             };
             let user =
@@ -882,7 +1159,7 @@ fn cmd_verify(a: VerifyArgs, quiet: bool) -> Result<ExitCode> {
     let archive = match open(&a.archive, &a.keys) {
         Ok(x) => x,
         Err(e) => {
-            eprintln!("error: {e:#}");
+            eprintln!("error: {e}");
             return Ok(ExitCode::from(2));
         }
     };
@@ -1059,10 +1336,16 @@ fn cmd_keygen(a: KeygenArgs) -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let (quiet, cmd) = match parse_cli() {
+        Ok(Some(c)) => c,
+        Ok(None) => return ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("lode: error: {e}");
+            return ExitCode::from(2);
+        }
+    };
     let cancel = install_signal_handler();
-    let quiet = cli.quiet;
-    let r: Result<ExitCode> = match cli.cmd {
+    let r: Result<ExitCode> = match cmd {
         Cmd::Create(a) => cmd_create(a, quiet, cancel).map(|_| ExitCode::SUCCESS),
         Cmd::Append(a) => cmd_append(a, quiet, cancel).map(|_| ExitCode::SUCCESS),
         Cmd::Extract(a) => cmd_extract(a, quiet, cancel).map(|_| ExitCode::SUCCESS),
@@ -1085,11 +1368,11 @@ fn main() -> ExitCode {
     match r {
         Ok(c) => c,
         Err(e) => {
-            if matches!(e.downcast_ref::<lode::Error>(), Some(lode::Error::Cancelled)) {
+            if e.is_cancelled() {
                 eprintln!("lode: cancelled");
                 return ExitCode::from(130);
             }
-            eprintln!("lode: {e:#}");
+            eprintln!("lode: {e}");
             ExitCode::FAILURE
         }
     }

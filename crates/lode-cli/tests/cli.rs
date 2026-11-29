@@ -43,7 +43,7 @@ fn same(a: &Path, b: &Path) {
 
 #[test]
 fn create_list_info_extract_verify() {
-    let d = tempfile::tempdir().unwrap();
+    let d = lode::tmp::tempdir().unwrap();
     let src = tree(d.path());
     let arc = d.path().join("t.lode");
     run(&["c", "-q", s(&arc), s(&src)]);
@@ -72,7 +72,7 @@ fn create_list_info_extract_verify() {
 
 #[test]
 fn password_and_public_key() {
-    let d = tempfile::tempdir().unwrap();
+    let d = lode::tmp::tempdir().unwrap();
     let src = tree(d.path());
     let pw = d.path().join("pw");
     fs::write(&pw, "s3cret pass\n").unwrap();
@@ -98,7 +98,7 @@ fn password_and_public_key() {
 
 #[test]
 fn corrupt_repair_salvage() {
-    let d = tempfile::tempdir().unwrap();
+    let d = lode::tmp::tempdir().unwrap();
     let src = tree(d.path());
     let arc = d.path().join("r.lode");
     run(&["c", "-q", "-r", "10", s(&arc), s(&src)]);
@@ -128,7 +128,7 @@ fn corrupt_repair_salvage() {
 
 #[test]
 fn append_snapshot_and_protect() {
-    let d = tempfile::tempdir().unwrap();
+    let d = lode::tmp::tempdir().unwrap();
     let src = tree(d.path());
     let arc = d.path().join("g.lode");
     run(&["c", "-q", "-r", "0", s(&arc), s(&src)]);
@@ -147,7 +147,7 @@ fn append_snapshot_and_protect() {
 
 #[test]
 fn stdout_streaming() {
-    let d = tempfile::tempdir().unwrap();
+    let d = lode::tmp::tempdir().unwrap();
     let src = tree(d.path());
     let arc = d.path().join("p.lode");
     let o = lode().args(["c", "-q", "-", s(&src)]).output().unwrap();
@@ -160,7 +160,7 @@ fn stdout_streaming() {
 
 #[test]
 fn other_formats_list_and_extract() {
-    let d = tempfile::tempdir().unwrap();
+    let d = lode::tmp::tempdir().unwrap();
     let src = tree(d.path());
     let ok = Command::new("tar").args(["czf", "a.tar.gz", "src"]).current_dir(d.path()).status().unwrap();
     assert!(ok.success());

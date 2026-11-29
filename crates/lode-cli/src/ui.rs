@@ -116,15 +116,58 @@ pub fn mode_string(kind: Kind, mode: u32) -> String {
 
 /// Format a Unix time in the local time zone as `YYYY-MM-DD HH:MM`.
 pub fn local_time(sec: i64) -> String {
-    // SAFETY: localtime_r writes into our zeroed struct; inputs are valid.
-    unsafe {
-        let t = sec as libc::time_t;
-        let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&t, &mut tm).is_null() {
-            return "????-??-?? ??:??".into();
-        }
-        format!("{:04}-{:02}-{:02} {:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
+    match lode::sys::local_time(sec) {
+        Some(t) => format!("{:04}-{:02}-{:02} {:02}:{:02}", t.year, t.month, t.day, t.hour, t.minute),
+        None => "????-??-?? ??:??".into(),
     }
+}
+
+extern "C" {
+    fn tcgetattr(fd: std::ffi::c_int, termios: *mut u8) -> std::ffi::c_int;
+    fn tcsetattr(fd: std::ffi::c_int, action: std::ffi::c_int, termios: *const u8) -> std::ffi::c_int;
+}
+
+/// Ask for a password on the terminal without showing what is typed.
+/// Falls back to standard input when there is no terminal.
+pub fn read_password(prompt: &str) -> std::io::Result<lode::zeroize::Zeroizing<Vec<u8>>> {
+    use std::io::{BufRead, Write};
+    use std::os::fd::AsRawFd;
+    // `struct termios` on Linux: four u32 flag words, then c_line, c_cc[32]
+    // and two speeds (60 bytes); `c_lflag` is the fourth word.
+    const LFLAG: usize = 12;
+    const ECHO: u32 = 0o10;
+    const ECHONL: u32 = 0o100;
+    let mut line = lode::zeroize::Zeroizing::new(String::new());
+    match std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty") {
+        Ok(tty) => {
+            let fd = tty.as_raw_fd();
+            let mut saved = [0u8; 64];
+            // SAFETY: the buffer is larger than `struct termios`.
+            let have = unsafe { tcgetattr(fd, saved.as_mut_ptr()) } == 0;
+            if have {
+                let mut quiet = saved;
+                let mut flags = u32::from_ne_bytes(quiet[LFLAG..LFLAG + 4].try_into().unwrap());
+                flags = (flags & !ECHO) | ECHONL;
+                quiet[LFLAG..LFLAG + 4].copy_from_slice(&flags.to_ne_bytes());
+                // SAFETY: as above; TCSANOW = 0.
+                unsafe { tcsetattr(fd, 0, quiet.as_ptr()) };
+            }
+            (&tty).write_all(prompt.as_bytes())?;
+            (&tty).flush()?;
+            let res = std::io::BufReader::new(&tty).read_line(&mut line);
+            if have {
+                // SAFETY: restores the settings read above.
+                unsafe { tcsetattr(fd, 0, saved.as_ptr()) };
+            }
+            res?;
+        }
+        Err(_) => {
+            eprint!("{prompt}");
+            std::io::stdin().lock().read_line(&mut line)?;
+        }
+    }
+    let trimmed = line.trim_end_matches(['\n', '\r']).as_bytes().to_vec();
+    Ok(lode::zeroize::Zeroizing::new(trimmed))
 }
 
 #[derive(Clone, Copy)]

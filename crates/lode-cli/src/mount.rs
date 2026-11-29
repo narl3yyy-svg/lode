@@ -5,23 +5,25 @@
 //! archives can be browsed, searched and copied from without extracting.
 
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use anyhow::{Context, Result};
-use fuser::{
-    Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, LockOwner, MountOption,
-    OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEntry, ReplyOpen, ReplyXattr, Request,
-};
+use crate::err::{Context, Result};
+use crate::fuse::{self, Attr, DirEntry, ReadOnlyFs};
 
 use lode::catalog::{Entry, Kind, Segment, Timestamp};
 use lode::reader::Archive;
 
-const TTL: Duration = Duration::from_secs(3600);
+/// `st_mode` type bits.
+type FileType = u32;
+const S_IFREG: u32 = 0o100000;
+const S_IFDIR: u32 = 0o040000;
+const S_IFLNK: u32 = 0o120000;
+const S_IFCHR: u32 = 0o020000;
+const S_IFBLK: u32 = 0o060000;
+const S_IFIFO: u32 = 0o010000;
 
 struct Node {
     parent: u64,
@@ -38,44 +40,34 @@ pub struct LodeFs {
     nodes: Vec<Node>,
     uid: u32,
     gid: u32,
-    destroyed: Arc<AtomicBool>,
+    /// When the mount happened (times of directories not in the archive).
+    now: i64,
 }
 
-fn time(t: Timestamp) -> SystemTime {
-    if t.sec >= 0 {
-        UNIX_EPOCH + Duration::new(t.sec as u64, t.nsec)
-    } else {
-        UNIX_EPOCH.checked_sub(Duration::new(t.sec.unsigned_abs(), 0)).unwrap_or(UNIX_EPOCH)
-    }
+fn time(t: Timestamp) -> (i64, u32) {
+    (t.sec, t.nsec)
 }
 
 fn file_type(k: Kind) -> FileType {
     match k {
-        Kind::File | Kind::Hardlink => FileType::RegularFile,
-        Kind::Dir => FileType::Directory,
-        Kind::Symlink => FileType::Symlink,
-        Kind::CharDevice => FileType::CharDevice,
-        Kind::BlockDevice => FileType::BlockDevice,
-        Kind::Fifo | Kind::Whiteout => FileType::NamedPipe,
+        Kind::File | Kind::Hardlink => S_IFREG,
+        Kind::Dir => S_IFDIR,
+        Kind::Symlink => S_IFLNK,
+        Kind::CharDevice => S_IFCHR,
+        Kind::BlockDevice => S_IFBLK,
+        Kind::Fifo | Kind::Whiteout => S_IFIFO,
     }
 }
 
 impl LodeFs {
-    pub fn new(archive: Arc<Archive>, view: Vec<Entry>, destroyed: Arc<AtomicBool>) -> Self {
-        // SAFETY: getuid/getgid have no preconditions.
-        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    pub fn new(archive: Arc<Archive>, view: Vec<Entry>) -> Self {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
         let mut fs = Self {
             archive,
-            nodes: vec![Node {
-                parent: 1,
-                entry: None,
-                kind: FileType::Directory,
-                children: BTreeMap::new(),
-                starts: Vec::new(),
-            }],
-            uid,
-            gid,
-            destroyed,
+            nodes: vec![Node { parent: 1, entry: None, kind: S_IFDIR, children: BTreeMap::new(), starts: Vec::new() }],
+            uid: lode::sys::uid(),
+            gid: lode::sys::gid(),
+            now,
         };
         // Resolve hard links to their targets' content.
         let by_path: std::collections::HashMap<Vec<u8>, Entry> =
@@ -102,7 +94,7 @@ impl LodeFs {
                         fs.nodes.push(Node {
                             parent: cur,
                             entry: None,
-                            kind: FileType::Directory,
+                            kind: S_IFDIR,
                             children: BTreeMap::new(),
                             starts: Vec::new(),
                         });
@@ -132,12 +124,13 @@ impl LodeFs {
         fs
     }
 
-    fn node(&self, ino: INodeNo) -> Option<&Node> {
-        let i = ino.0.checked_sub(1)? as usize;
+    fn node(&self, ino: u64) -> Option<&Node> {
+        let i = ino.checked_sub(1)? as usize;
         self.nodes.get(i)
     }
 
-    fn attr(&self, ino: u64, n: &Node) -> FileAttr {
+    fn attr(&self, ino: u64, n: &Node) -> Attr {
+        let now = (self.now, 0);
         let (size, mode, uid, gid, mtime, atime, ctime, rdev) = match &n.entry {
             Some(e) => (
                 if e.kind() == Kind::Symlink { e.link_target.len() as u64 } else { e.size },
@@ -149,27 +142,19 @@ impl LodeFs {
                 time(e.ctime),
                 e.rdev as u32,
             ),
-            None => {
-                let now = SystemTime::now();
-                (0, 0o755, self.uid, self.gid, now, now, now, 0)
-            }
+            None => (0, 0o755, self.uid, self.gid, now, now, now, 0),
         };
-        FileAttr {
-            ino: INodeNo(ino),
+        Attr {
+            ino,
             size,
-            blocks: size.div_ceil(512),
             atime,
             mtime,
             ctime,
-            crtime: mtime,
-            kind: n.kind,
-            perm: (mode & 0o7777) as u16,
-            nlink: if n.kind == FileType::Directory { 2 } else { 1 },
+            mode: n.kind | (mode & 0o7777),
+            nlink: if n.kind == S_IFDIR { 2 } else { 1 },
             uid,
             gid,
             rdev,
-            blksize: 4096,
-            flags: 0,
         }
     }
 
@@ -202,95 +187,52 @@ impl LodeFs {
     }
 }
 
-impl Filesystem for LodeFs {
-    fn destroy(&mut self) {
-        self.destroyed.store(true, Ordering::SeqCst);
+impl ReadOnlyFs for LodeFs {
+    fn lookup(&self, parent: u64, name: &[u8]) -> Result<Attr, i32> {
+        let p = self.node(parent).ok_or(fuse::ENOENT)?;
+        let ino = *p.children.get(name).ok_or(fuse::ENOENT)?;
+        Ok(self.attr(ino, &self.nodes[(ino - 1) as usize]))
     }
 
-    fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        let Some(p) = self.node(parent) else { return reply.error(Errno::ENOENT) };
-        match p.children.get(name.as_bytes()) {
-            Some(&ino) => {
-                let n = &self.nodes[(ino - 1) as usize];
-                reply.entry(&TTL, &self.attr(ino, n), Generation(0));
-            }
-            None => reply.error(Errno::ENOENT),
-        }
+    fn getattr(&self, ino: u64) -> Result<Attr, i32> {
+        self.node(ino).map(|n| self.attr(ino, n)).ok_or(fuse::ENOENT)
     }
 
-    fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
-        match self.node(ino) {
-            Some(n) => reply.attr(&TTL, &self.attr(ino.0, n)),
-            None => reply.error(Errno::ENOENT),
-        }
-    }
-
-    fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
+    fn readlink(&self, ino: u64) -> Result<Vec<u8>, i32> {
         match self.node(ino).and_then(|n| n.entry.as_ref()) {
-            Some(e) if e.kind() == Kind::Symlink => reply.data(&e.link_target),
-            _ => reply.error(Errno::EINVAL),
+            Some(e) if e.kind() == Kind::Symlink => Ok(e.link_target.clone()),
+            _ => Err(fuse::EINVAL),
         }
     }
 
-    fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, _kill: bool, reply: ReplyOpen) {
-        if self.node(ino).is_none() {
-            return reply.error(Errno::ENOENT);
-        }
-        if flags.0 & libc::O_ACCMODE != libc::O_RDONLY {
-            return reply.error(Errno::EROFS);
-        }
-        reply.opened(FileHandle(0), FopenFlags::FOPEN_KEEP_CACHE);
+    fn read(&self, ino: u64, offset: u64, size: u32) -> Result<Vec<u8>, i32> {
+        let n = self.node(ino).ok_or(fuse::ENOENT)?;
+        self.read_range(n, offset, size as usize).map_err(|e| {
+            eprintln!("lode mount: read error: {e}");
+            fuse::EIO
+        })
     }
 
-    fn read(
-        &self,
-        _req: &Request,
-        ino: INodeNo,
-        _fh: FileHandle,
-        offset: u64,
-        size: u32,
-        _flags: OpenFlags,
-        _lock: Option<LockOwner>,
-        reply: ReplyData,
-    ) {
-        let Some(n) = self.node(ino) else { return reply.error(Errno::ENOENT) };
-        match self.read_range(n, offset, size as usize) {
-            Ok(d) => reply.data(&d),
-            Err(e) => {
-                eprintln!("lode mount: read error: {e}");
-                reply.error(Errno::EIO)
-            }
+    fn readdir(&self, ino: u64, f: &mut dyn FnMut(DirEntry<'_>) -> bool) -> Result<(), i32> {
+        let n = self.node(ino).ok_or(fuse::ENOENT)?;
+        if !f(DirEntry { ino, mode: S_IFDIR, name: b"." }) || !f(DirEntry { ino: n.parent, mode: S_IFDIR, name: b".." })
+        {
+            return Ok(());
         }
-    }
-
-    fn readdir(&self, _req: &Request, ino: INodeNo, _fh: FileHandle, offset: u64, mut reply: ReplyDirectory) {
-        let Some(n) = self.node(ino) else { return reply.error(Errno::ENOENT) };
-        let mut items: Vec<(u64, FileType, &[u8])> =
-            vec![(ino.0, FileType::Directory, b"."), (n.parent, FileType::Directory, b"..")];
         for (name, &child) in &n.children {
-            items.push((child, self.nodes[(child - 1) as usize].kind, name));
-        }
-        for (i, (child, kind, name)) in items.into_iter().enumerate().skip(offset as usize) {
-            if reply.add(INodeNo(child), (i + 1) as u64, kind, OsStr::from_bytes(name)) {
+            if !f(DirEntry { ino: child, mode: self.nodes[(child - 1) as usize].kind, name }) {
                 break;
             }
         }
-        reply.ok();
+        Ok(())
     }
 
-    fn getxattr(&self, _req: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
-        let Some(e) = self.node(ino).and_then(|n| n.entry.as_ref()) else {
-            return reply.error(Errno::ENODATA);
-        };
-        match e.xattrs.iter().find(|(k, _)| k == name.as_bytes()) {
-            Some((_, v)) if size == 0 => reply.size(v.len() as u32),
-            Some((_, v)) if (size as usize) < v.len() => reply.error(Errno::ERANGE),
-            Some((_, v)) => reply.data(v),
-            None => reply.error(Errno::ENODATA),
-        }
+    fn getxattr(&self, ino: u64, name: &[u8]) -> Result<Vec<u8>, i32> {
+        let e = self.node(ino).and_then(|n| n.entry.as_ref()).ok_or(fuse::ENODATA)?;
+        e.xattrs.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()).ok_or(fuse::ENODATA)
     }
 
-    fn listxattr(&self, _req: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
+    fn listxattr(&self, ino: u64) -> Result<Vec<u8>, i32> {
         let mut buf = Vec::new();
         if let Some(e) = self.node(ino).and_then(|n| n.entry.as_ref()) {
             for (k, _) in &e.xattrs {
@@ -298,13 +240,7 @@ impl Filesystem for LodeFs {
                 buf.push(0);
             }
         }
-        if size == 0 {
-            reply.size(buf.len() as u32)
-        } else if (size as usize) < buf.len() {
-            reply.error(Errno::ERANGE)
-        } else {
-            reply.data(&buf)
-        }
+        Ok(buf)
     }
 }
 
@@ -316,18 +252,11 @@ pub fn run(
     cancel: Arc<AtomicBool>,
     quiet: bool,
 ) -> Result<()> {
-    let destroyed = Arc::new(AtomicBool::new(false));
-    let fs = LodeFs::new(Arc::clone(&archive), view, Arc::clone(&destroyed));
-    let mut cfg = Config::default();
-    cfg.mount_options = vec![
-        MountOption::RO,
-        MountOption::NoDev,
-        MountOption::NoSuid,
-        MountOption::FSName(format!("lode:{}", archive.path().display())),
-        MountOption::Subtype("lode".into()),
-    ];
-    cfg.n_threads = Some(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8));
-    let session = fuser::spawn_mount(fs, mountpoint, &cfg)
+    let fs = LodeFs::new(Arc::clone(&archive), view);
+    // fusermount3 splits options at commas.
+    let fsname = format!("lode:{}", archive.path().display()).replace([',', '\\'], "_");
+    let options = format!("ro,nodev,nosuid,fsname={fsname},subtype=lode");
+    let session = fuse::Session::mount(mountpoint, &options)
         .with_context(|| format!("mounting on {} (is fusermount3 installed?)", mountpoint.display()))?;
     if !quiet {
         eprintln!(
@@ -337,17 +266,22 @@ pub fn run(
             mountpoint.display()
         );
     }
-    loop {
-        if destroyed.load(Ordering::SeqCst) {
-            session.join()?;
-            break;
-        }
-        if cancel.load(Ordering::SeqCst) {
-            session.umount_and_join()?;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    let done = AtomicBool::new(false);
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            // Ctrl-C: unmount, which ends the request loops.
+            while !done.load(Ordering::SeqCst) {
+                if cancel.load(Ordering::SeqCst) {
+                    let _ = fuse::unmount(session.mountpoint());
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        session.serve(&fs, threads);
+        done.store(true, Ordering::SeqCst);
+    });
     if !quiet {
         eprintln!("Unmounted.");
     }
