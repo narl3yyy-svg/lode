@@ -17,6 +17,11 @@ zstd = { version = "0.13", default-features = false, features = ["arrays", "zdic
 chacha20poly1305 = { version = "0.10", features = ["std"] }
 argon2 = { version = "0.5", features = ["std"] }
 x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+# SSH ed25519 keys as recipients: OpenSSH key files (with passphrases) and
+# the Edwards to Montgomery conversion.
+ssh-key = { version = "0.6", default-features = false, features = ["std", "ed25519", "encryption"] }
+curve25519-dalek = "4.1"
+sha2 = "0.10"
 getrandom = "0.2"
 zeroize = { version = "1.7", features = ["derive"] }
 reed-solomon-simd = "3"

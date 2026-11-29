@@ -134,6 +134,8 @@ Reed–Solomon parity over GF(2¹⁶) via `reed-solomon-simd` (O(n log n), SIMD)
 
 * Per-archive random data key, wrapped in password (Argon2id, default 256 MiB, t=3, p=4)
   and/or X25519 slots, like LUKS key slots. Adding recipients never weakens other slots.
+* SSH ed25519 keys are converted to X25519 (as `age` does), so an archive can be locked to
+  a key people already have; the OpenSSH private key file, with its passphrase, opens it.
 * Sub-keys via BLAKE3 `derive_key` with distinct contexts: record encryption, chunk ids,
   chunker gear table.
 * XChaCha20-Poly1305 with random 192-bit nonces (no nonce-reuse risk across appends or

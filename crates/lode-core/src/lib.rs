@@ -25,6 +25,7 @@ pub mod format;
 pub mod reader;
 pub mod recovery;
 pub mod scan;
+pub mod ssh;
 mod sys;
 pub mod verify;
 pub mod writer;

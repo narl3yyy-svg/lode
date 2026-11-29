@@ -316,6 +316,46 @@ fn public_key_encryption() {
     assert_same_tree(&e.src, &out.join("tree"));
 }
 
+/// An ssh-ed25519 public key plus a password: either one opens the archive,
+/// and the writer's data key reads it back without either.
+#[test]
+fn ssh_key_or_password() {
+    let e = env();
+    let keys = e.root.join("keys");
+    fs::create_dir(&keys).unwrap();
+    let ok = std::process::Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-C", "demo", "-N", "", "-f"])
+        .arg(keys.join("id_ed25519"))
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok {
+        eprintln!("ssh-keygen not available; skipped");
+        return;
+    }
+    let public = fs::read_to_string(keys.join("id_ed25519.pub")).unwrap();
+    let private = fs::read_to_string(keys.join("id_ed25519")).unwrap();
+    let arc = e.root.join("ssh.lode");
+    let mut o = opts(Mode::Fast);
+    o.recipients.push(lode::crypto::PublicKey::parse(&public).unwrap());
+    o.passwords.push(Zeroizing::new(b"pw".to_vec()));
+    let mut summary = make(&arc, std::slice::from_ref(&e.src), &o);
+
+    let dk = summary.data_key.take().expect("encrypted archive returns its data key");
+    let a = Archive::open(&arc, &[Credential::DataKey(dk)]).unwrap();
+    assert!(lode::verify::verify(&a, None).unwrap().ok());
+    assert!(Archive::open(&arc, &[]).is_err());
+
+    let sk = SecretKey::parse_file(&private).unwrap();
+    let out = e.root.join("out-ssh");
+    extract_all(&arc, &[Credential::Secret(sk)], &out);
+    assert_same_tree(&e.src, &out.join("tree"));
+    let out = e.root.join("out-pw");
+    extract_all(&arc, &[Credential::Password(Zeroizing::new(b"pw".to_vec()))], &out);
+    assert_same_tree(&e.src, &out.join("tree"));
+    let other = SecretKey::generate().unwrap();
+    assert!(Archive::open(&arc, &[Credential::Secret(other)]).is_err());
+}
+
 /// Offset of the first data record in an archive.
 fn first_data_record(arc: &Path, creds: &[Credential]) -> (u64, u64) {
     let a = Archive::open(arc, creds).unwrap();

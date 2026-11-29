@@ -30,6 +30,9 @@ pub enum Error {
     #[error("wrong password or key")]
     WrongKey,
 
+    #[error("the SSH key is protected with a passphrase")]
+    KeyLocked,
+
     #[error("authentication failed: data was modified or damaged ({0})")]
     AuthFailed(String),
 

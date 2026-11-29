@@ -140,7 +140,7 @@ pub fn create(ctx: &egui::Context, inputs: Vec<PathBuf>, output: PathBuf, mut op
     Job::spawn(ctx, title, Basis::Read, move |progress, cancel| {
         opts.progress = Some(progress);
         opts.cancel = Some(cancel);
-        let summary =
+        let mut summary =
             match lode::writer::create(Output::Path { path: output.clone(), overwrite: false }, None, &inputs, &opts) {
                 Ok(s) => s,
                 Err(e) => return err_outcome(e),
@@ -148,7 +148,8 @@ pub fn create(ctx: &egui::Context, inputs: Vec<PathBuf>, output: PathBuf, mut op
         // Read the new archive back from disk and check every chunk against
         // its hash, so a failing disk or USB stick is caught now rather than
         // when the files are needed.
-        let creds: Vec<Credential> = opts.passwords.iter().map(|p| Credential::Password(p.clone())).collect();
+        // The data key reads it back even when only an SSH public key was given.
+        let creds: Vec<Credential> = summary.data_key.take().map(Credential::DataKey).into_iter().collect();
         let check = Archive::open(&output, &creds).and_then(|a| lode::verify::verify(&a, None));
         match check {
             Ok(rep) if rep.ok() => Outcome::Created { path: output, summary },
@@ -167,8 +168,40 @@ pub fn create(ctx: &egui::Context, inputs: Vec<PathBuf>, output: PathBuf, mut op
 }
 
 pub fn open(ctx: &egui::Context, path: PathBuf, creds: Vec<Credential>) -> Job {
+    open_with_ssh(ctx, path, creds, Vec::new(), None)
+}
+
+/// Like [`open`], also trying passphrase-protected SSH keys with
+/// `passphrase` (deriving their key takes a moment, so it is done here).
+pub fn open_with_ssh(
+    ctx: &egui::Context,
+    path: PathBuf,
+    mut creds: Vec<Credential>,
+    locked: Vec<PathBuf>,
+    passphrase: Option<Zeroizing<Vec<u8>>>,
+) -> Job {
     let title = format!("Opening {}", file_name(&path));
-    Job::spawn(ctx, title, Basis::Indeterminate, move |_, _| match Archive::open(&path, &creds) {
+    Job::spawn(ctx, title, Basis::Indeterminate, move |_, _| {
+        if let Some(pass) = &passphrase {
+            for p in &locked {
+                let text = std::fs::read_to_string(p).map(Zeroizing::new);
+                if let Ok(sk) = text
+                    .map_err(lode::Error::from)
+                    .and_then(|t| lode::crypto::SecretKey::parse_file_with_passphrase(&t, Some(pass)))
+                {
+                    creds.push(Credential::Secret(sk));
+                }
+            }
+        }
+        if creds.is_empty() {
+            return Outcome::WrongPassword;
+        }
+        open_now(path, &creds)
+    })
+}
+
+fn open_now(path: PathBuf, creds: &[Credential]) -> Outcome {
+    match Archive::open(&path, creds) {
         Ok(a) => match a.view(None) {
             Ok(view) => Outcome::Opened(Box::new(Opened {
                 path,
@@ -181,7 +214,7 @@ pub fn open(ctx: &egui::Context, path: PathBuf, creds: Vec<Credential>) -> Job {
             Err(e) => err_outcome(e),
         },
         Err(e) => err_outcome(e),
-    })
+    }
 }
 
 pub fn extract(
@@ -453,12 +486,13 @@ pub fn convert(ctx: &egui::Context, path: PathBuf, pw: Option<Zeroizing<Vec<u8>>
         if let Some(p) = &pw {
             opts.passwords.push(p.clone());
         }
-        let summary =
+        let mut summary =
             match lode::writer::create(Output::Path { path: output.clone(), overwrite: false }, None, &inputs, &opts) {
                 Ok(s) => s,
                 Err(e) => return err_outcome(e),
             };
-        let creds: Vec<Credential> = opts.passwords.iter().map(|p| Credential::Password(p.clone())).collect();
+        // The data key reads it back even when only an SSH public key was given.
+        let creds: Vec<Credential> = summary.data_key.take().map(Credential::DataKey).into_iter().collect();
         match Archive::open(&output, &creds).and_then(|a| lode::verify::verify(&a, None)) {
             Ok(rep) if rep.ok() => Outcome::Created { path: output, summary },
             Ok(rep) => Outcome::Failed(format!("The new archive failed its check: {}", rep.problems.join("; "))),

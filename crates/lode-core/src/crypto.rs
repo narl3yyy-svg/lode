@@ -6,7 +6,8 @@
 //!   - *password slots* derive the KEK with **Argon2id** (memory hard);
 //!   - *recipient slots* derive it from an **X25519** exchange with an
 //!     ephemeral key, so anyone holding the public key can create archives that
-//!     only the secret-key holder can read (useful for backup servers).
+//!     only the secret-key holder can read (useful for backup servers). The
+//!     public key is a `lodepk1…` key or an `ssh-ed25519` key (see [`crate::ssh`]).
 //! * Independent sub-keys are derived from the data key with BLAKE3's
 //!   `derive_key` for record encryption, chunk identifiers (keyed hashing) and
 //!   the chunker gear table.
@@ -95,6 +96,12 @@ impl KdfParams {
 /// The archive's random data key.
 #[derive(Clone)]
 pub struct DataKey(Zeroizing<[u8; 32]>);
+
+impl std::fmt::Debug for DataKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DataKey(..)")
+    }
+}
 
 impl DataKey {
     pub fn generate() -> Result<Self> {
@@ -347,12 +354,22 @@ impl KeySlot {
 pub enum Credential {
     Password(Zeroizing<Vec<u8>>),
     Secret(SecretKey),
+    /// The archive's data key itself, as returned in
+    /// [`crate::writer::Summary::data_key`]: lets the program that just wrote
+    /// an archive read it back without the password or secret key.
+    DataKey(DataKey),
 }
 
 /// Try every credential against every slot.
 pub fn unlock(slots: &[KeySlot], creds: &[Credential], archive_id: &[u8; 16]) -> Result<DataKey> {
     if creds.is_empty() {
         return Err(Error::KeyRequired);
+    }
+    if let Some(dk) = creds.iter().find_map(|c| match c {
+        Credential::DataKey(dk) => Some(dk.clone()),
+        _ => None,
+    }) {
+        return Ok(dk);
     }
     for cred in creds {
         for slot in slots {
@@ -420,8 +437,23 @@ fn decode_key(prefix: &str, s: &str) -> Result<[u8; 32]> {
 }
 
 impl PublicKey {
+    /// Parse a `lodepk1…` key or an `ssh-ed25519 AAAA…` line.
     pub fn parse(s: &str) -> Result<Self> {
+        if crate::ssh::looks_like_public(s) {
+            return Ok(crate::ssh::parse_public(s)?.key);
+        }
         Ok(Self(decode_key(PK_PREFIX, s)?))
+    }
+
+    /// The X25519 form of an Ed25519 public key (birational map to the
+    /// Montgomery curve). Rejects invalid and small-order points.
+    pub fn from_ed25519(ed: &[u8; 32]) -> Result<Self> {
+        let bad = || Error::InvalidArgument("invalid ed25519 public key".into());
+        let point = curve25519_dalek::edwards::CompressedEdwardsY(*ed).decompress().ok_or_else(bad)?;
+        if point.is_small_order() {
+            return Err(bad());
+        }
+        Ok(Self(point.to_montgomery().to_bytes()))
     }
 }
 
@@ -446,8 +478,27 @@ impl SecretKey {
         Zeroizing::new(encode_key(SK_PREFIX, &self.0))
     }
 
-    /// Parse a key file: the first line starting with the secret-key prefix.
+    /// The X25519 secret matching [`PublicKey::from_ed25519`]: the first half
+    /// of SHA-512 of the Ed25519 seed (clamped when used).
+    pub fn from_ed25519_seed(seed: &[u8; 32]) -> Self {
+        use sha2::Digest;
+        let h = Zeroizing::new(<[u8; 64]>::from(sha2::Sha512::digest(seed)));
+        let mut k = Zeroizing::new([0u8; 32]);
+        k.copy_from_slice(&h[..32]);
+        Self(k)
+    }
+
+    /// Parse a key file: a Lode key file (`lodesk1…`) or an OpenSSH ed25519
+    /// private key without a passphrase.
     pub fn parse_file(contents: &str) -> Result<Self> {
+        Self::parse_file_with_passphrase(contents, None)
+    }
+
+    /// Like [`Self::parse_file`]; `passphrase` unlocks a protected SSH key.
+    pub fn parse_file_with_passphrase(contents: &str, passphrase: Option<&[u8]>) -> Result<Self> {
+        if crate::ssh::looks_like_private(contents) {
+            return crate::ssh::parse_private(contents, passphrase);
+        }
         let line = contents
             .lines()
             .map(str::trim)

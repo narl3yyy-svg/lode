@@ -91,7 +91,9 @@ struct KeyArgs {
     /// Read the password from the first line of FILE instead of prompting.
     #[arg(long, value_name = "FILE")]
     password_file: Option<PathBuf>,
-    /// Secret key file for archives encrypted to a public key.
+    /// Secret key file for archives encrypted to a public key: a Lode key
+    /// file or an OpenSSH ed25519 private key. Without it, the ed25519 keys
+    /// in ~/.ssh are tried.
     #[arg(short = 'i', long, value_name = "FILE")]
     identity: Vec<PathBuf>,
 }
@@ -154,7 +156,9 @@ struct CreateArgs {
     /// Read the password from the first line of FILE.
     #[arg(long, value_name = "FILE")]
     password_file: Option<PathBuf>,
-    /// Encrypt to this public key (repeatable). Combines with --encrypt.
+    /// Encrypt to this public key: a lodepk1… key, an "ssh-ed25519 AAAA…"
+    /// key, or a file holding them such as ~/.ssh/id_ed25519.pub
+    /// (repeatable). Combines with --encrypt: any one of them opens it.
     #[arg(short = 'R', long, value_name = "PUBKEY")]
     recipient: Vec<String>,
     /// Argon2id memory cost in MiB.
@@ -363,13 +367,76 @@ fn new_password(file: &Option<PathBuf>) -> Result<Zeroizing<Vec<u8>>> {
     }
 }
 
+/// Read a secret key file, asking for the passphrase of a protected SSH key.
+fn load_identity(path: &Path) -> Result<SecretKey> {
+    let text = Zeroizing::new(std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?);
+    match SecretKey::parse_file(&text) {
+        Err(lode::Error::KeyLocked) => {
+            let pass = prompt_password(&format!("Passphrase for {}: ", path.display()))?;
+            SecretKey::parse_file_with_passphrase(&text, Some(&pass)).map_err(|e| match e {
+                lode::Error::WrongKey => anyhow::anyhow!("wrong passphrase for {}", path.display()),
+                e => e.into(),
+            })
+        }
+        r => r.with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// Public keys from a -R value: the key itself, or a file holding keys.
+fn recipients(arg: &str) -> Result<Vec<PublicKey>> {
+    let path = Path::new(arg);
+    if !arg.starts_with("lodepk1") && !lode::ssh::looks_like_public(arg) && path.is_file() {
+        let text = std::fs::read_to_string(path).with_context(|| format!("reading {arg}"))?;
+        let keys = text
+            .lines()
+            .enumerate()
+            .map(|(n, l)| (n + 1, l.trim()))
+            .filter(|(_, l)| !l.is_empty() && !l.starts_with('#'))
+            .map(|(n, l)| PublicKey::parse(l).with_context(|| format!("{arg}, line {n}")))
+            .collect::<Result<Vec<_>>>()?;
+        if keys.is_empty() {
+            bail!("{arg}: no public key in file");
+        }
+        return Ok(keys);
+    }
+    Ok(vec![PublicKey::parse(arg).with_context(|| format!("recipient {arg}"))?])
+}
+
+/// The user's ed25519 SSH keys that open an archive with these slots.
+fn ssh_credentials(header: &lode::format::Header, ask: bool) -> Result<Vec<Credential>> {
+    let Some(home) = std::env::var_os("HOME") else { return Ok(Vec::new()) };
+    for id in lode::ssh::find_identities(&Path::new(&home).join(".ssh")) {
+        let sk = if id.encrypted {
+            if !ask {
+                continue;
+            }
+            match load_identity(&id.path) {
+                Ok(sk) => sk,
+                Err(e) => {
+                    eprintln!("warning: {e:#}");
+                    continue;
+                }
+            }
+        } else {
+            match id.load(None) {
+                Ok(sk) => sk,
+                Err(_) => continue,
+            }
+        };
+        let cred = [Credential::Secret(sk)];
+        if lode::crypto::unlock(&header.slots, &cred, &header.archive_id).is_ok() {
+            return Ok(cred.into());
+        }
+    }
+    Ok(Vec::new())
+}
+
 /// Build credentials for an archive, prompting only if it is encrypted.
 fn credentials(archive: &Path, keys: &KeyArgs) -> Result<Vec<Credential>> {
     let header = lode::reader::probe(archive).with_context(|| format!("opening {}", archive.display()))?;
     let mut creds = Vec::new();
     for id in &keys.identity {
-        let text = Zeroizing::new(std::fs::read_to_string(id).with_context(|| format!("reading {}", id.display()))?);
-        creds.push(Credential::Secret(SecretKey::parse_file(&text)?));
+        creds.push(Credential::Secret(load_identity(id)?));
     }
     if !header.encrypted() {
         return Ok(creds);
@@ -378,8 +445,17 @@ fn credentials(archive: &Path, keys: &KeyArgs) -> Result<Vec<Credential>> {
         creds.push(Credential::Password(read_password_file(f)?));
     } else if creds.is_empty() {
         let has_password_slot = header.slots.iter().any(|s| s.kind_name() == "password");
+        let has_key_slot = header.slots.iter().any(|s| s.kind_name() != "password");
+        if has_key_slot {
+            // An unprotected key in ~/.ssh opens it without a prompt; ask for
+            // SSH passphrases only when there is no password to ask for.
+            creds = ssh_credentials(&header, !has_password_slot)?;
+            if !creds.is_empty() {
+                return Ok(creds);
+            }
+        }
         if !has_password_slot {
-            bail!("this archive is encrypted to a public key: pass the secret key with -i FILE");
+            bail!("none of your SSH keys opens this archive: pass the secret key with -i FILE");
         }
         creds.push(Credential::Password(prompt_password(&format!("Password for {}: ", archive.display()))?));
     }
@@ -485,7 +561,7 @@ fn cmd_create(a: CreateArgs, quiet: bool, cancel: Arc<AtomicBool>) -> Result<()>
         opts.passwords.push(new_password(&a.password_file)?);
     }
     for r in &a.recipient {
-        opts.recipients.push(PublicKey::parse(r).with_context(|| format!("recipient {r}"))?);
+        opts.recipients.extend(recipients(r)?);
     }
     opts.kdf = KdfParams { m_kib: a.kdf_memory.saturating_mul(1024), ..KdfParams::default() };
     let to_stdout = a.archive.as_os_str() == "-";
@@ -766,7 +842,7 @@ fn cmd_info(a: InfoArgs) -> Result<()> {
     if h.encrypted() {
         let pw = h.slots.iter().filter(|s| s.kind_name() == "password").count();
         let pk = h.slots.len() - pw;
-        println!("Encryption   XChaCha20-Poly1305 · {pw} password slot(s) · {pk} public-key slot(s)");
+        println!("Encryption   XChaCha20-Poly1305 · {pw} password slot(s) · {pk} public-key (SSH or Lode key) slot(s)");
     } else {
         println!("Encryption   none");
     }
@@ -917,8 +993,7 @@ fn cmd_salvage(a: SalvageArgs, quiet: bool, cancel: Arc<AtomicBool>) -> Result<E
     // Credentials: probe may fail on a damaged header, so prompt directly.
     let mut creds = Vec::new();
     for id in &a.keys.identity {
-        let text = Zeroizing::new(std::fs::read_to_string(id)?);
-        creds.push(Credential::Secret(SecretKey::parse_file(&text)?));
+        creds.push(Credential::Secret(load_identity(id)?));
     }
     if let Some(f) = &a.keys.password_file {
         creds.push(Credential::Password(read_password_file(f)?));

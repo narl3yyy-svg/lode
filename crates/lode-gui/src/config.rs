@@ -13,6 +13,27 @@ pub enum ThemeChoice {
     Dark,
 }
 
+/// What opens an encrypted archive made in the app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Lock {
+    #[default]
+    Password,
+    Ssh,
+    /// A password or an SSH key: either one opens it.
+    Both,
+}
+
+impl Lock {
+    pub fn password(self) -> bool {
+        self != Lock::Ssh
+    }
+
+    pub fn ssh(self) -> bool {
+        self != Lock::Password
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -22,11 +43,22 @@ pub struct Config {
     /// Recovery data in percent.
     pub recovery_percent: f32,
     pub recent: Vec<PathBuf>,
+    /// Last choice of password, SSH key or both.
+    pub lock: Lock,
+    /// SSH public keys last used to encrypt (public, not secret).
+    pub ssh_keys: String,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { wizard_done: false, theme: ThemeChoice::System, recovery_percent: 3.0, recent: Vec::new() }
+        Self {
+            wizard_done: false,
+            theme: ThemeChoice::System,
+            recovery_percent: 3.0,
+            recent: Vec::new(),
+            lock: Lock::Password,
+            ssh_keys: String::new(),
+        }
     }
 }
 

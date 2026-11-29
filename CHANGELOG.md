@@ -4,6 +4,23 @@ All notable changes to Lode are documented here. The project follows
 [Semantic Versioning](https://semver.org/). The on-disk format has its own version
 number, documented in [docs/FORMAT.md](docs/FORMAT.md).
 
+## [0.4.0] - 2026-11-28
+
+### Added
+- **Lock archives with an SSH key.** Any `ssh-ed25519` public key can encrypt an archive;
+  the matching OpenSSH private key opens it, including keys protected with a passphrase.
+  - Desktop app: *Protect with password or SSH key*, then choose *Password*, *SSH key* or
+    *Both* (either one opens it). Paste one or more public keys, or click *+ id_ed25519* to
+    add your own; each key is checked as you type and shown with its fingerprint.
+  - Opening: if one of the ed25519 keys in `~/.ssh` opens the archive, it opens without a
+    prompt; a passphrase-protected key asks for its passphrase. *Use a key file…* accepts
+    OpenSSH private keys too.
+  - Command line: `-R` takes `ssh-ed25519 …` keys or a file such as `~/.ssh/id_ed25519.pub`;
+    `-i` takes OpenSSH private keys (asking for the passphrase); without `-i`, the keys in
+    `~/.ssh` are tried.
+  - The archive format is unchanged: an SSH key is stored as an ordinary public-key slot.
+- New archives locked only to a public key are still read back and verified after creating.
+
 ## [0.3.2] - 2026-11-28
 
 ### Added
@@ -153,6 +170,7 @@ First public release. Archive format version 1.
 - **FUSE mount** (`lode mount`), `lode cat`, streaming to stdout, `lode protect`,
   `lode keygen`, `lode info` with archive root hash.
 
+[0.4.0]: https://github.com/narl3yyy-svg/lode/releases/tag/v0.4.0
 [0.3.2]: https://github.com/narl3yyy-svg/lode/releases/tag/v0.3.2
 [0.3.1]: https://github.com/narl3yyy-svg/lode/releases/tag/v0.3.1
 [0.3.0]: https://github.com/narl3yyy-svg/lode/releases/tag/v0.3.0

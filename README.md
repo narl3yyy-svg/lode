@@ -44,7 +44,7 @@ Content: OK (15 records, 13140 entries, 93.0 MiB verified)
 | 🧠 **Adaptive compression** | Every block is routed to the codec that works best for it: zstd with long-distance matching, the **LCM** context-mixing compressor for maximum ratio, branch-converting **x86/ARM64 filters** for executables, **delta filters** for raw tables and audio, and *store* for data that is already compressed. Decided by real trial compression, not guesswork. |
 | ♻️ **Deduplication** | Content-defined chunking with BLAKE3 identifiers. Ten copies of a file, or this week's backup next to last week's, cost almost nothing. |
 | 🛟 **Self-healing** | Interleaved Reed–Solomon recovery data (3 % by default) rebuilds damaged sectors, torn writes and bit rot in place with `lode repair`. Shard-level hashes find damage exactly. |
-| 🔐 **Encryption** | XChaCha20-Poly1305 for every record, Argon2id for passwords, X25519 public keys for write-only backup servers. File names, sizes and structure are encrypted too. Tampering is detected, never silently ignored. |
+| 🔐 **Encryption** | XChaCha20-Poly1305 for every record, Argon2id for passwords, **SSH ed25519 keys** or X25519 public keys for write-only backup servers. File names, sizes and structure are encrypted too. Tampering is detected, never silently ignored. |
 | 🐧 **Complete Linux metadata** | Permissions incl. setuid/sticky, owners (by name and id), nanosecond timestamps, symlinks, hard links, sparse files, device nodes, FIFOs, xattrs, **POSIX ACLs**, **SELinux labels** and **file capabilities**, by default. |
 | 🗂️ **Generations & snapshots** | Append to an archive, or take incremental `--snapshot` backups. Unchanged files are not even re-read. Every earlier generation stays restorable. |
 | 📂 **Mount it** | `lode mount backup.lode ~/mnt`: browse, grep and copy straight out of the archive with FUSE. |
@@ -102,7 +102,8 @@ light theme that follows your system:
 
 * **Create archives** by dropping files on the window. Lode uses its **Balanced** compression
   for everything, choosing the best method for each kind of data automatically. You choose the
-  recovery data and an optional password, with a strength meter. Every new archive is **read
+  recovery data and how it is locked: a password (with a strength meter), an **SSH key**, or
+  both. Every new archive is **read
   back from disk and verified** before Lode reports success, so a failing drive is caught
   immediately. The result is short and clear: a green check, the size before and after side by
   side, and buttons to open the archive or show it in its folder.
@@ -125,10 +126,15 @@ light theme that follows your system:
   other archives. It works in Dolphin and on the desktop.
   These quick actions run in a small progress window. *Extract here* is smart: an archive with a single
   folder is extracted as that folder, anything else goes into a new folder named after the archive.
-* **Private by design.** With a password, file names, folders, sizes and dates are encrypted
-  together with the contents: without the password nobody can even see the list of files.
-  Use *Protect with a password* when creating an archive, or *Compress with password…* in the
-  right-click menu.
+* **Private by design.** With a password or key, file names, folders, sizes and dates are
+  encrypted together with the contents: without it nobody can even see the list of files.
+  Use *Protect with password or SSH key* when creating an archive, or *Compress with
+  password…* in the right-click menu.
+* **Lock with your SSH key.** Paste an `ssh-ed25519` public key (or click *+ id_ed25519* to
+  use your own) and choose *SSH key* or *Both*. Only the matching private key opens the
+  archive, so there is no password to guess: when it is in `~/.ssh` the archive simply opens,
+  and a key protected with a passphrase asks for that passphrase. With *Both*, either the
+  password or the key opens it.
 * **Opens where you work.** New windows, including *Open with Lode* and the right-click
   progress windows, open on the screen where you last used Lode instead of the first monitor,
   and the main window remembers its size.
@@ -138,8 +144,8 @@ light theme that follows your system:
 
 <div align="center">
 <img src="docs/screenshots/created.png" alt="Lode: archive created and verified" width="32%">
+<img src="docs/screenshots/encryption.png" alt="Lode: lock an archive with a password or an SSH key" width="32%">
 <img src="docs/screenshots/wizard.png" alt="Setup wizard: welcome" width="32%">
-<img src="docs/screenshots/wizard-integration.png" alt="Setup wizard: right-click menu option" width="32%">
 </div>
 
 ## Install
@@ -236,6 +242,10 @@ lode x project.lode -C ~/restore
 # Encrypt with a password (file names are encrypted too)
 lode c -e secrets.lode ~/Documents/taxes
 
+# Encrypt to an SSH key: your ~/.ssh/id_ed25519 opens it without a prompt
+lode c -R ~/.ssh/id_ed25519.pub secrets.lode ~/Documents/taxes
+lode c -e -R "ssh-ed25519 AAAA… friend@laptop" shared.lode ./photos   # password or key
+
 # Maximum compression (slow, symmetric)
 lode c --smallest dataset.lode ./corpus
 
@@ -280,7 +290,7 @@ Run `lode help <command>` for all options.
 | `protect` | | Add or resize recovery data (e.g. after streaming) |
 | `cat` | | Write one file to stdout |
 | `mount` | | Read-only FUSE mount |
-| `keygen` | | Create an X25519 key pair |
+| `keygen` | | Create an X25519 key pair (or use an SSH ed25519 key) |
 
 ## How it works
 
@@ -326,7 +336,7 @@ online which predictions to trust. Two SSE stages refine the result and a binary
 coder emits it. It's all integer arithmetic, so it is bit-exact on every machine.
 
 **6. Encryption.** A random data key per archive, wrapped in password slots (Argon2id, 256 MiB)
-and/or X25519 public-key slots. Every record is sealed with XChaCha20-Poly1305, bound to the
+and/or X25519 public-key slots (Lode keys or SSH ed25519 keys). Every record is sealed with XChaCha20-Poly1305, bound to the
 archive id, its type, sequence number and length, so records cannot be modified, reordered,
 truncated or transplanted between archives without detection.
 
@@ -359,7 +369,7 @@ Found a security issue? Please see [SECURITY.md](SECURITY.md).
 
 ## Status and versioning
 
-Lode is at **0.3.2**. Version 0.2 added the desktop app; 0.3 opens other archive formats. The on-disk format is **version 1** and
+Lode is at **0.4.0**. Version 0.2 added the desktop app; 0.3 opens other archive formats; 0.4 locks archives with SSH keys. The on-disk format is **version 1** and
 fully documented. Format changes before 1.0 will remain readable by newer releases or come
 with a migration path. See [CHANGELOG.md](CHANGELOG.md).
 
@@ -369,7 +379,7 @@ with a migration path. See [CHANGELOG.md](CHANGELOG.md).
 * **Deflate recompression** for PNG/zip/gzip/PDF streams (*precomp*-style)
 * Create zip and tar archives (reading them works since 0.3)
 * Nautilus (GNOME Files) right-click integration
-* Desktop app: create encrypted archives for public-key recipients, mount from the browser
+* Desktop app: mount from the browser
 * Prune old generations and compact archives
 * Parallel chunk hashing and reading for NVMe-speed `--fast`
 

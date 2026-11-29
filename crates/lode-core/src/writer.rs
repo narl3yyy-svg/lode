@@ -148,6 +148,11 @@ pub struct Summary {
     pub archive_bytes: u64,
     pub recovery_bytes: u64,
     pub warnings: Vec<String>,
+    /// The data key of a newly created encrypted archive, so the caller can
+    /// read it back (for example to verify it) with
+    /// [`Credential::DataKey`] even when only a public key was given. Never
+    /// written anywhere; drop it when done.
+    pub data_key: Option<DataKey>,
 }
 
 // ---------------------------------------------------------------------------
@@ -773,6 +778,7 @@ pub fn create(
     }
     let archive_id: [u8; 16] = random_array()?;
     let encrypted = !opts.passwords.is_empty() || !opts.recipients.is_empty();
+    let mut data_key = None;
     let (keys, slots) = if encrypted {
         let dk = DataKey::generate()?;
         let mut slots = Vec::new();
@@ -782,7 +788,9 @@ pub fn create(
         for r in &opts.recipients {
             slots.push(KeySlot::new_recipient(&dk, r, &archive_id)?);
         }
-        (Keys::from_data_key(&dk), slots)
+        let keys = Keys::from_data_key(&dk);
+        data_key = Some(dk);
+        (keys, slots)
     } else {
         (Keys::plain(), Vec::new())
     };
@@ -812,8 +820,10 @@ pub fn create(
             );
             engine.summary.warnings = warnings;
             engine.add_items(&items)?;
-            let (mut sink, _trailer, summary) = engine.finish(Index::default(), false, &opts.label, &header_bytes)?;
+            let (mut sink, _trailer, mut summary) =
+                engine.finish(Index::default(), false, &opts.label, &header_bytes)?;
             sink.flush()?;
+            summary.data_key = data_key;
             Ok(summary)
         }
         Output::Path { path, overwrite } => {
@@ -857,6 +867,7 @@ pub fn create(
             } else {
                 tmp.persist_noclobber(&path).map_err(|e| Error::path(&path, e.error))?;
             }
+            summary.data_key = data_key;
             Ok(summary)
         }
     }

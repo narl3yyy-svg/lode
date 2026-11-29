@@ -241,6 +241,11 @@ wrapped[48]`. The writer draws an ephemeral X25519 key, computes
 result), and `KEK = derive_key("lode 2026-11 v1 x25519 key wrapping", S ‖ E ‖ R)`.
 Prefix = `u8 2 ‖ E ‖ R`.
 
+An OpenSSH `ssh-ed25519` key can be used as `R`: the Ed25519 point is mapped to
+its X25519 (Montgomery) u-coordinate, and the secret is the first 32 bytes of
+SHA-512 of the Ed25519 seed, as in libsodium's `crypto_sign_ed25519_*_to_curve25519`.
+Such a slot is an ordinary type 2 slot; it does not record which key was used.
+
 Public keys are written as `lodepk1` + hex(key[32] ‖ checksum[4]), secret keys
 as `lodesk1` + hex(…), where checksum is the first 4 bytes of
 `H("lode key checksum" ‖ prefix ‖ key)`.
