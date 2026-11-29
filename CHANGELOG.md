@@ -4,6 +4,17 @@ All notable changes to Lode are documented here. The project follows
 [Semantic Versioning](https://semver.org/). The on-disk format has its own version
 number, documented in [docs/FORMAT.md](docs/FORMAT.md).
 
+## [0.4.1] - 2026-11-28
+
+### Changed
+- Lode no longer looks in `~/.ssh` for keys. Keys can live anywhere, and you say where:
+  - Creating: paste the public key or use *Load from file…* to read a `.pub` file. Picking
+    a private key there is refused with a hint to choose the `.pub` file.
+  - Opening: the unlock dialog has a *Private key* row with *Choose…*/*Change…*. Lode
+    remembers the path of the chosen key (never the key itself) and asks for its
+    passphrase when it has one.
+  - Command line: pass the private key with `-i FILE`; nothing is tried automatically.
+
 ## [0.4.0] - 2026-11-28
 
 ### Added
@@ -170,6 +181,7 @@ First public release. Archive format version 1.
 - **FUSE mount** (`lode mount`), `lode cat`, streaming to stdout, `lode protect`,
   `lode keygen`, `lode info` with archive root hash.
 
+[0.4.1]: https://github.com/narl3yyy-svg/lode/releases/tag/v0.4.1
 [0.4.0]: https://github.com/narl3yyy-svg/lode/releases/tag/v0.4.0
 [0.3.2]: https://github.com/narl3yyy-svg/lode/releases/tag/v0.3.2
 [0.3.1]: https://github.com/narl3yyy-svg/lode/releases/tag/v0.3.1

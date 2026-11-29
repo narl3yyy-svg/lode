@@ -90,8 +90,6 @@ enum Prompt {
         pubkey_only: bool,
         /// The archive has public-key slots (SSH or Lode keys).
         has_keys: bool,
-        /// Passphrase-protected ed25519 keys in ~/.ssh to try with the input.
-        locked: Vec<PathBuf>,
         /// An archive in another format (zip, 7z, ...): password only.
         foreign: bool,
         /// Put the cursor in the password field on the next frame. Asked for
@@ -112,6 +110,7 @@ enum Picked {
     ExtractInto(PathBuf, Vec<Entry>),
     ExtractToFor(PathBuf),
     KeyFile(PathBuf),
+    PublicKeyFile(PathBuf),
 }
 
 struct ResultView {
@@ -159,8 +158,6 @@ pub struct LodeApp {
     show_pw: bool,
     /// Pasted SSH (or Lode) public keys, one per line.
     ssh_keys: String,
-    /// `.pub` files of the user's own ed25519 keys, for the quick-add buttons.
-    my_keys: Vec<(String, String)>,
 
     opened: Option<Opened>,
     dir: Vec<u8>,
@@ -177,7 +174,10 @@ pub struct LodeApp {
     prompt: Option<Prompt>,
     dialog: Option<Dialog>,
     queue: VecDeque<Task>,
+    /// Private key chosen in the unlock dialog (remembered in the settings).
     key_file: Option<PathBuf>,
+    /// `key_file` is an SSH key protected with a passphrase.
+    key_locked: bool,
     error: Option<String>,
     integration_error: Option<String>,
     placement: crate::placement::Tracker,
@@ -216,7 +216,11 @@ fn parse_key_lines(text: &str) -> Vec<KeyLine> {
                     Err(_) => KeyLine {
                         line,
                         label: String::new(),
-                        key: Err("not a public key (it should start with ssh-ed25519)".into()),
+                        key: Err(if l.contains("PRIVATE KEY") {
+                            "this is a private key: paste the public key (.pub) instead".into()
+                        } else {
+                            "not a public key (it should start with ssh-ed25519)".into()
+                        }),
                     },
                 }
             }
@@ -231,27 +235,12 @@ fn short_err(e: lode::Error) -> String {
     }
 }
 
-/// The user's own ed25519 public keys in ~/.ssh: (file name, key line),
-/// `id_ed25519.pub` first.
-fn my_ssh_keys() -> Vec<(String, String)> {
-    let dir = crate::config::home().join(".ssh");
-    let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
-    let mut v: Vec<(String, String)> = rd
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let stem = name.strip_suffix(".pub")?.to_string();
-            if e.metadata().ok()?.len() > 16 * 1024 {
-                return None;
-            }
-            let line = std::fs::read_to_string(e.path()).ok()?.lines().next()?.trim().to_string();
-            lode::ssh::parse_public(&line).ok()?;
-            Some((stem, line))
-        })
-        .collect();
-    v.sort_by_key(|(n, _)| (n != "id_ed25519", n.clone()));
-    v.truncate(4);
-    v
+/// Whether a private key file is an SSH key with a passphrase.
+fn key_needs_passphrase(p: &Path) -> bool {
+    std::fs::read_to_string(p)
+        .ok()
+        .and_then(|t| lode::ssh::private_needs_passphrase(&Zeroizing::new(t)))
+        .unwrap_or(false)
 }
 
 fn ts_now() -> f64 {
@@ -397,7 +386,6 @@ impl LodeApp {
             show_pw: false,
             ssh_keys: String::new(),
             lock: Lock::Password,
-            my_keys: my_ssh_keys(),
             opened: None,
             dir: Vec::new(),
             selected: BTreeSet::new(),
@@ -413,12 +401,17 @@ impl LodeApp {
             dialog: None,
             queue: VecDeque::new(),
             key_file: None,
+            key_locked: false,
             error: None,
             integration_error: None,
             placement: crate::placement::Tracker::new(!compact),
         };
         app.lock = app.cfg.lock;
         app.ssh_keys = app.cfg.ssh_keys.clone();
+        if let Some(k) = app.cfg.key_file.clone().filter(|k| k.is_file()) {
+            app.key_locked = key_needs_passphrase(&k);
+            app.key_file = Some(k);
+        }
         prune_previews();
         let ctx = &cc.egui_ctx;
         match launch {
@@ -506,23 +499,6 @@ impl LodeApp {
             Ok(h) if h.encrypted() => {
                 let pubkey_only = !h.slots.iter().any(|s| s.kind_name() == "password");
                 let has_keys = h.slots.iter().any(|s| s.kind_name() != "password");
-                let mut locked = Vec::new();
-                if has_keys {
-                    // An SSH key without a passphrase opens it straight away.
-                    for id in lode::ssh::find_identities(&crate::config::home().join(".ssh")) {
-                        if id.encrypted {
-                            locked.push(id.path);
-                            continue;
-                        }
-                        let Ok(sk) = id.load(None) else { continue };
-                        let cred = [Credential::Secret(sk)];
-                        if lode::crypto::unlock(&h.slots, &cred, &h.archive_id).is_ok() {
-                            self.pending = Some(purpose);
-                            self.job = Some(jobs::open(ctx, path, cred.into()));
-                            return;
-                        }
-                    }
-                }
                 self.prompt = Some(Prompt::Password {
                     path,
                     purpose,
@@ -530,7 +506,6 @@ impl LodeApp {
                     error: None,
                     pubkey_only,
                     has_keys,
-                    locked,
                     foreign: false,
                     focus: true,
                 });
@@ -795,7 +770,6 @@ impl LodeApp {
                     error: None,
                     pubkey_only: false,
                     has_keys: false,
-                    locked: Vec::new(),
                     foreign: true,
                     focus: true,
                 });
@@ -914,7 +888,45 @@ impl LodeApp {
                     .collect();
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(520.0, 330.0)));
             }
-            Picked::KeyFile(p) => self.key_file = Some(p),
+            Picked::KeyFile(p) => {
+                self.key_locked = key_needs_passphrase(&p);
+                if let Some(Prompt::Password { error, focus, .. }) = &mut self.prompt {
+                    *error = None;
+                    *focus = true;
+                }
+                if self.cfg.key_file.as_ref() != Some(&p) {
+                    self.cfg.key_file = Some(p.clone());
+                    self.cfg.save();
+                }
+                self.key_file = Some(p);
+            }
+            Picked::PublicKeyFile(p) => match std::fs::read_to_string(&p).map(Zeroizing::new) {
+                Ok(text) if lode::ssh::looks_like_private(&text) => {
+                    self.error = Some(format!(
+                        "{} is a private key. Choose the public key, usually the same name ending in .pub.",
+                        jobs::file_name(&p)
+                    ));
+                }
+                Ok(text) if text.len() < 64 * 1024 => {
+                    let lines: Vec<&str> =
+                        text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
+                    if lines.is_empty() {
+                        self.error = Some(format!("{} is empty.", jobs::file_name(&p)));
+                    }
+                    for l in lines {
+                        if self.ssh_keys.lines().any(|k| k.trim() == l) {
+                            continue;
+                        }
+                        if !self.ssh_keys.trim().is_empty() && !self.ssh_keys.ends_with('\n') {
+                            self.ssh_keys.push('\n');
+                        }
+                        self.ssh_keys.push_str(l);
+                        self.ssh_keys.push('\n');
+                    }
+                }
+                Ok(_) => self.error = Some(format!("{} is not a public key file.", jobs::file_name(&p))),
+                Err(e) => self.error = Some(format!("Cannot read {}: {e}", p.display())),
+            },
         }
     }
 
@@ -1027,12 +1039,14 @@ impl LodeApp {
                     self.add_inputs(vec![home.join("Documents"), home.join("Pictures")]);
                     self.encrypt = true;
                     self.lock = Lock::Both;
-                    self.ssh_keys = self.my_keys.first().map(|k| format!("{}\n", k.1)).unwrap_or_default();
+                    self.ssh_keys = std::fs::read_to_string(home.join("Keys/laptop_ed25519.pub")).unwrap_or_default();
                     *self.pw1 = "correct horse battery".into();
                     *self.pw2 = "correct horse battery".into();
                 }
                 "unlock:ssh" => {
                     let home = crate::config::home();
+                    self.key_file = Some(home.join("Keys/laptop_ed25519"));
+                    self.key_locked = true;
                     self.prompt = Some(Prompt::Password {
                         path: home.join("Documents/Taxes 2026.lode"),
                         purpose: Purpose::Browse,
@@ -1040,7 +1054,6 @@ impl LodeApp {
                         error: None,
                         pubkey_only: false,
                         has_keys: true,
-                        locked: vec![home.join(".ssh/id_ed25519")],
                         foreign: false,
                         focus: true,
                     });
@@ -1327,26 +1340,15 @@ impl LodeApp {
                     .desired_rows(2)
                     .desired_width(ui.available_width().min(520.0)),
             );
-            if !self.my_keys.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    theme::muted(ui, "Your keys:");
-                    let mut add = None;
-                    for (name, line) in &self.my_keys {
-                        let present = self.ssh_keys.lines().any(|l| l.trim() == line);
-                        let r = ui.add_enabled_ui(!present, |ui| theme::secondary(ui, &format!("+ {name}"))).inner;
-                        if r.on_hover_text(line.as_str()).clicked() {
-                            add = Some(line.clone());
-                        }
-                    }
-                    if let Some(line) = add {
-                        if !self.ssh_keys.trim().is_empty() && !self.ssh_keys.ends_with('\n') {
-                            self.ssh_keys.push('\n');
-                        }
-                        self.ssh_keys.push_str(&line);
-                        self.ssh_keys.push('\n');
-                    }
-                });
-            }
+            ui.horizontal(|ui| {
+                if theme::secondary(ui, "Load from file…").on_hover_text("Choose a public key file (.pub)").clicked()
+                {
+                    self.open_dialog(DialogKind::OpenFile, "Public key file", None, |v| {
+                        v.into_iter().next().map(Picked::PublicKeyFile)
+                    });
+                }
+                theme::muted(ui, "or paste it above. Only the public key goes here, never the private key.");
+            });
             for k in parse_key_lines(&self.ssh_keys) {
                 ui.horizontal(|ui| match &k.key {
                     Ok(_) => {
@@ -1368,8 +1370,8 @@ impl LodeApp {
             match self.lock {
                 Lock::Password => "There is no way to recover a forgotten password.",
                 Lock::Ssh => {
-                    "Only the matching private key opens it; Lode finds it in ~/.ssh. Keep a backup of that \
-                     key: without it nobody can open the archive."
+                    "Only the matching private key opens it: you choose that file when opening the archive. \
+                     Keep it safe with a backup; without it nobody can open the archive."
                 }
                 Lock::Both => "Either the password or the SSH key opens it. Lose both and nobody can open it.",
             },
@@ -2072,18 +2074,24 @@ impl LodeApp {
         let busy = self.job.is_some();
         match &mut self.prompt {
             None => {}
-            Some(Prompt::Password { path, purpose, input, error, pubkey_only, has_keys, locked, foreign, focus }) => {
+            Some(Prompt::Password { path, purpose, input, error, pubkey_only, has_keys, foreign, focus }) => {
                 let foreign = *foreign;
                 let pubkey_only = *pubkey_only;
+                let has_keys = *has_keys;
                 let key_file = self.key_file.clone();
+                let key_locked = self.key_locked && key_file.is_some();
                 egui::Modal::new(egui::Id::unique("pw")).frame(theme::modal_frame(ctx)).show(ctx, |ui| {
-                    ui.set_width(420.0);
+                    ui.set_width(440.0);
                     theme::h2(ui, "🔑 Encrypted archive");
                     theme::muted(ui, jobs::file_name(path));
-                    if *has_keys {
+                    if has_keys {
                         theme::muted(
                             ui,
-                            if pubkey_only { "Opens with an SSH key." } else { "Opens with a password or an SSH key." },
+                            if pubkey_only {
+                                "Opens with the private key that belongs to the public key it was locked with."
+                            } else {
+                                "Opens with its password, or with the private key that belongs to its public key."
+                            },
                         );
                     }
                     ui.add_space(6.0);
@@ -2095,8 +2103,32 @@ impl LodeApp {
                             submit = true;
                         }
                     }
-                    let passphrase = !locked.is_empty() || key_file.is_some();
-                    let hint = match (!pubkey_only, passphrase) {
+                    if has_keys && !foreign {
+                        ui.horizontal(|ui| {
+                            ui.label("Private key");
+                            match &key_file {
+                                Some(k) => {
+                                    let name = jobs::file_name(k);
+                                    let r = theme::badge(ui, &format!("🔑 {name}"), p.accent);
+                                    r.on_hover_text(k.display().to_string());
+                                }
+                                None => {
+                                    theme::muted(ui, "none chosen");
+                                }
+                            }
+                            let label = if key_file.is_some() { "Change…" } else { "Choose…" };
+                            if theme::secondary(ui, label).clicked() {
+                                let start = key_file.as_ref().and_then(|k| k.parent()).map(Path::to_path_buf);
+                                action = Some(Box::new(move |app, _ctx| {
+                                    app.open_dialog(DialogKind::OpenFile, "Private key file", start, |v| {
+                                        v.into_iter().next().map(Picked::KeyFile)
+                                    });
+                                }));
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
+                    let hint = match (!pubkey_only, key_locked) {
                         (true, false) => "Password",
                         (true, true) => "Password or SSH key passphrase",
                         (false, true) => "SSH key passphrase",
@@ -2115,28 +2147,6 @@ impl LodeApp {
                         }
                         submit |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     }
-                    if pubkey_only && key_file.is_none() {
-                        if locked.is_empty() {
-                            theme::muted(ui, "None of the keys in ~/.ssh opens it. Choose its private key file.");
-                        } else {
-                            let names: Vec<_> = locked.iter().map(|p| jobs::file_name(p)).collect();
-                            theme::muted(ui, format!("Your SSH key: {}", names.join(", ")));
-                        }
-                    }
-                    ui.horizontal(|ui| {
-                        if !foreign && theme::secondary(ui, "Use a key file…").clicked() {
-                            action = Some(Box::new(|app, _ctx| {
-                                let ssh = crate::config::home().join(".ssh");
-                                let start = ssh.is_dir().then_some(ssh);
-                                app.open_dialog(DialogKind::OpenFile, "Private key file", start, |v| {
-                                    v.into_iter().next().map(Picked::KeyFile)
-                                });
-                            }));
-                        }
-                        if let Some(k) = &key_file {
-                            theme::muted(ui, jobs::file_name(k));
-                        }
-                    });
                     if let Some(e) = error {
                         ui.label(RichText::new(e.as_str()).color(p.danger));
                     }
@@ -2148,7 +2158,8 @@ impl LodeApp {
                     }
                     ui.add_space(6.0);
                     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                        submit |= theme::primary(ui, "Unlock", !busy).clicked();
+                        let ready = !(pubkey_only && key_file.is_none());
+                        submit |= theme::primary(ui, "Unlock", !busy && ready).clicked();
                         if theme::secondary(ui, "Cancel").clicked() {
                             action = Some(Box::new(|app, ctx| {
                                 app.prompt = None;
@@ -2162,7 +2173,6 @@ impl LodeApp {
                     if submit && !busy {
                         let pw = Zeroizing::new(input.as_bytes().to_vec());
                         let (path, purpose) = (path.clone(), purpose.clone());
-                        let mut locked = locked.clone();
                         *error = None;
                         action = Some(Box::new(move |app, ctx| {
                             if foreign {
@@ -2182,20 +2192,23 @@ impl LodeApp {
                             if !pw.is_empty() && !pubkey_only {
                                 creds.push(Credential::Password(pw.clone()));
                             }
-                            if let Some(k) = app.key_file.clone() {
+                            let mut locked = Vec::new();
+                            if let Some(k) = app.key_file.clone().filter(|_| has_keys) {
                                 let text = match std::fs::read_to_string(&k) {
                                     Ok(t) => Zeroizing::new(t),
-                                    Err(e) => return set_error(app, format!("Key file: {e}")),
+                                    Err(e) => return set_error(app, format!("Private key: {e}")),
                                 };
                                 match SecretKey::parse_file(&text) {
                                     Ok(sk) => creds.push(Credential::Secret(sk)),
-                                    Err(lode::Error::KeyLocked) => locked.insert(0, k),
-                                    Err(e) => return set_error(app, format!("Key file: {}", short_err(e))),
+                                    Err(lode::Error::KeyLocked) => locked.push(k),
+                                    Err(e) => return set_error(app, format!("Private key: {}", short_err(e))),
                                 }
                             }
                             if pw.is_empty() && creds.is_empty() {
-                                if !locked.is_empty() && pubkey_only {
-                                    set_error(app, "Enter the passphrase of your SSH key.".into());
+                                if !locked.is_empty() {
+                                    set_error(app, "Enter the passphrase of the SSH key.".into());
+                                } else if pubkey_only {
+                                    set_error(app, "Choose the private key file.".into());
                                 }
                                 return;
                             }

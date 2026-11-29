@@ -47,6 +47,9 @@ pub struct Config {
     pub lock: Lock,
     /// SSH public keys last used to encrypt (public, not secret).
     pub ssh_keys: String,
+    /// Where the user keeps the private key chosen to open archives (the
+    /// path only; the key itself is never copied).
+    pub key_file: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -58,6 +61,7 @@ impl Default for Config {
             recent: Vec::new(),
             lock: Lock::Password,
             ssh_keys: String::new(),
+            key_file: None,
         }
     }
 }

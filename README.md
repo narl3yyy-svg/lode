@@ -130,11 +130,12 @@ light theme that follows your system:
   encrypted together with the contents: without it nobody can even see the list of files.
   Use *Protect with password or SSH key* when creating an archive, or *Compress with
   password…* in the right-click menu.
-* **Lock with your SSH key.** Paste an `ssh-ed25519` public key (or click *+ id_ed25519* to
-  use your own) and choose *SSH key* or *Both*. Only the matching private key opens the
-  archive, so there is no password to guess: when it is in `~/.ssh` the archive simply opens,
-  and a key protected with a passphrase asks for that passphrase. With *Both*, either the
-  password or the key opens it.
+* **Lock with your SSH key.** Paste an `ssh-ed25519` public key, or load its `.pub` file
+  from wherever you keep it, and choose *SSH key* or *Both*. Only the matching private key
+  opens the archive, so there is no password to guess. When opening, you choose the private
+  key file (Lode remembers where it is, never searches for keys and never copies them), and a
+  key protected with a passphrase asks for that passphrase. With *Both*, either the password
+  or the key opens it.
 * **Opens where you work.** New windows, including *Open with Lode* and the right-click
   progress windows, open on the screen where you last used Lode instead of the first monitor,
   and the main window remembers its size.
@@ -242,8 +243,9 @@ lode x project.lode -C ~/restore
 # Encrypt with a password (file names are encrypted too)
 lode c -e secrets.lode ~/Documents/taxes
 
-# Encrypt to an SSH key: your ~/.ssh/id_ed25519 opens it without a prompt
-lode c -R ~/.ssh/id_ed25519.pub secrets.lode ~/Documents/taxes
+# Encrypt to an SSH key; open with its private key (asks for its passphrase)
+lode c -R ~/keys/laptop_ed25519.pub secrets.lode ~/Documents/taxes
+lode x -i ~/keys/laptop_ed25519 secrets.lode -C ~/restore
 lode c -e -R "ssh-ed25519 AAAA… friend@laptop" shared.lode ./photos   # password or key
 
 # Maximum compression (slow, symmetric)
@@ -369,7 +371,7 @@ Found a security issue? Please see [SECURITY.md](SECURITY.md).
 
 ## Status and versioning
 
-Lode is at **0.4.0**. Version 0.2 added the desktop app; 0.3 opens other archive formats; 0.4 locks archives with SSH keys. The on-disk format is **version 1** and
+Lode is at **0.4.1**. Version 0.2 added the desktop app; 0.3 opens other archive formats; 0.4 locks archives with SSH keys. The on-disk format is **version 1** and
 fully documented. Format changes before 1.0 will remain readable by newer releases or come
 with a migration path. See [CHANGELOG.md](CHANGELOG.md).
 

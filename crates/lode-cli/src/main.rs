@@ -91,9 +91,8 @@ struct KeyArgs {
     /// Read the password from the first line of FILE instead of prompting.
     #[arg(long, value_name = "FILE")]
     password_file: Option<PathBuf>,
-    /// Secret key file for archives encrypted to a public key: a Lode key
-    /// file or an OpenSSH ed25519 private key. Without it, the ed25519 keys
-    /// in ~/.ssh are tried.
+    /// Private key file for archives encrypted to a public key: a Lode key
+    /// file or an OpenSSH ed25519 private key (asks for its passphrase).
     #[arg(short = 'i', long, value_name = "FILE")]
     identity: Vec<PathBuf>,
 }
@@ -157,7 +156,7 @@ struct CreateArgs {
     #[arg(long, value_name = "FILE")]
     password_file: Option<PathBuf>,
     /// Encrypt to this public key: a lodepk1… key, an "ssh-ed25519 AAAA…"
-    /// key, or a file holding them such as ~/.ssh/id_ed25519.pub
+    /// key, or a file holding them such as laptop_ed25519.pub
     /// (repeatable). Combines with --encrypt: any one of them opens it.
     #[arg(short = 'R', long, value_name = "PUBKEY")]
     recipient: Vec<String>,
@@ -402,35 +401,6 @@ fn recipients(arg: &str) -> Result<Vec<PublicKey>> {
     Ok(vec![PublicKey::parse(arg).with_context(|| format!("recipient {arg}"))?])
 }
 
-/// The user's ed25519 SSH keys that open an archive with these slots.
-fn ssh_credentials(header: &lode::format::Header, ask: bool) -> Result<Vec<Credential>> {
-    let Some(home) = std::env::var_os("HOME") else { return Ok(Vec::new()) };
-    for id in lode::ssh::find_identities(&Path::new(&home).join(".ssh")) {
-        let sk = if id.encrypted {
-            if !ask {
-                continue;
-            }
-            match load_identity(&id.path) {
-                Ok(sk) => sk,
-                Err(e) => {
-                    eprintln!("warning: {e:#}");
-                    continue;
-                }
-            }
-        } else {
-            match id.load(None) {
-                Ok(sk) => sk,
-                Err(_) => continue,
-            }
-        };
-        let cred = [Credential::Secret(sk)];
-        if lode::crypto::unlock(&header.slots, &cred, &header.archive_id).is_ok() {
-            return Ok(cred.into());
-        }
-    }
-    Ok(Vec::new())
-}
-
 /// Build credentials for an archive, prompting only if it is encrypted.
 fn credentials(archive: &Path, keys: &KeyArgs) -> Result<Vec<Credential>> {
     let header = lode::reader::probe(archive).with_context(|| format!("opening {}", archive.display()))?;
@@ -445,17 +415,8 @@ fn credentials(archive: &Path, keys: &KeyArgs) -> Result<Vec<Credential>> {
         creds.push(Credential::Password(read_password_file(f)?));
     } else if creds.is_empty() {
         let has_password_slot = header.slots.iter().any(|s| s.kind_name() == "password");
-        let has_key_slot = header.slots.iter().any(|s| s.kind_name() != "password");
-        if has_key_slot {
-            // An unprotected key in ~/.ssh opens it without a prompt; ask for
-            // SSH passphrases only when there is no password to ask for.
-            creds = ssh_credentials(&header, !has_password_slot)?;
-            if !creds.is_empty() {
-                return Ok(creds);
-            }
-        }
         if !has_password_slot {
-            bail!("none of your SSH keys opens this archive: pass the secret key with -i FILE");
+            bail!("this archive is locked to a public key: pass its private key with -i FILE");
         }
         creds.push(Credential::Password(prompt_password(&format!("Password for {}: ", archive.display()))?));
     }

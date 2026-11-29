@@ -5,12 +5,11 @@
 //! Ed25519 point is mapped to its X25519 (Montgomery) form, the same way
 //! `age` and libsodium do, and the archive gets an ordinary public-key slot.
 //! The matching OpenSSH private key file, optionally protected with a
-//! passphrase, opens it. The archive does not record which key was used.
+//! passphrase, opens it. The archive does not record which key was used, and
+//! Lode never searches for keys: the user says where the private key is.
 //!
 //! Only ed25519 keys work this way: RSA and ECDSA keys cannot do an X25519
 //! key exchange.
-
-use std::path::{Path, PathBuf};
 
 use ssh_key::{HashAlg, PrivateKey};
 use zeroize::Zeroizing;
@@ -87,62 +86,10 @@ pub fn parse_private(text: &str, passphrase: Option<&[u8]>) -> Result<SecretKey>
     Ok(sk)
 }
 
-/// An ed25519 private key file found on disk.
-#[derive(Debug, Clone)]
-pub struct Identity {
-    pub path: PathBuf,
-    /// Protected with a passphrase.
-    pub encrypted: bool,
-    pub comment: String,
-}
-
-impl Identity {
-    /// Load the key; `passphrase` is used only if the file needs one.
-    pub fn load(&self, passphrase: Option<&[u8]>) -> Result<SecretKey> {
-        let text = Zeroizing::new(
-            std::fs::read_to_string(&self.path).map_err(|e| Error::PathIo { path: self.path.clone(), err: e })?,
-        );
-        parse_private(&text, passphrase)
-    }
-}
-
-/// The ed25519 private keys in an SSH directory (normally `~/.ssh`), sorted
-/// with `id_ed25519` first. Other key types and unreadable files are skipped.
-pub fn find_identities(dir: &Path) -> Vec<Identity> {
-    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
-    let mut found = Vec::new();
-    for e in rd.flatten() {
-        let path = e.path();
-        let name = e.file_name().to_string_lossy().into_owned();
-        if name.ends_with(".pub") || name.starts_with("known_hosts") || name == "config" || name == "authorized_keys" {
-            continue;
-        }
-        let Ok(meta) = std::fs::metadata(&path) else { continue };
-        if !meta.is_file() || meta.len() > 64 * 1024 {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(&path).map(Zeroizing::new) else { continue };
-        if !looks_like_private(&text) {
-            continue;
-        }
-        // The public half is readable without the passphrase.
-        let Ok(key) = PrivateKey::from_openssh(text.trim()) else { continue };
-        if key.public_key().key_data().ed25519().is_none() {
-            continue;
-        }
-        // A locked key keeps its comment in the encrypted part: take the one
-        // from the matching .pub file.
-        let mut comment = key.comment().to_string();
-        if comment.is_empty() {
-            let pub_path = dir.join(format!("{name}.pub"));
-            if let Some(p) = std::fs::read_to_string(pub_path).ok().and_then(|t| parse_public(&t).ok()) {
-                comment = p.comment;
-            }
-        }
-        found.push(Identity { path, encrypted: key.is_encrypted(), comment });
-    }
-    found.sort_by_key(|i| (i.path.file_name().is_none_or(|n| n != "id_ed25519"), i.path.clone()));
-    found
+/// Whether an OpenSSH private key file needs a passphrase (`None` when the
+/// text is not an OpenSSH private key).
+pub fn private_needs_passphrase(text: &str) -> Option<bool> {
+    looks_like_private(text).then(|| PrivateKey::from_openssh(text.trim()).ok().map(|k| k.is_encrypted()))?
 }
 
 #[cfg(test)]
@@ -188,22 +135,6 @@ mod tests {
         assert!(!looks_like_public("lodepk1abc"));
     }
 
-    #[test]
-    fn finds_keys_in_a_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        let sk = keypair(9);
-        std::fs::write(dir.path().join("work"), sk.to_openssh(LineEnding::LF).unwrap()).unwrap();
-        std::fs::write(dir.path().join("id_ed25519"), keypair(10).to_openssh(LineEnding::LF).unwrap()).unwrap();
-        std::fs::write(dir.path().join("id_ed25519.pub"), sk.public_key().to_openssh().unwrap()).unwrap();
-        std::fs::write(dir.path().join("known_hosts"), "x").unwrap();
-        std::fs::write(dir.path().join("notes"), "not a key").unwrap();
-        let ids = find_identities(dir.path());
-        assert_eq!(ids.len(), 2);
-        assert!(ids[0].path.ends_with("id_ed25519"));
-        assert!(!ids[0].encrypted);
-        assert!(ids[1].load(None).is_ok());
-    }
-
     /// Keys made by the real `ssh-keygen`, with and without a passphrase.
     /// Skipped when OpenSSH is not installed.
     #[test]
@@ -228,8 +159,8 @@ mod tests {
         }
         assert!(matches!(SecretKey::parse_file(&read("locked")), Err(Error::KeyLocked)));
         assert!(matches!(SecretKey::parse_file_with_passphrase(&read("locked"), Some(b"nope")), Err(Error::WrongKey)));
-        let ids = find_identities(dir.path());
-        assert_eq!(ids.len(), 2);
-        assert!(ids.iter().any(|i| i.encrypted && i.comment == "demo"));
+        assert_eq!(private_needs_passphrase(&read("locked")), Some(true));
+        assert_eq!(private_needs_passphrase(&read("plain")), Some(false));
+        assert_eq!(private_needs_passphrase("lodesk1abc"), None);
     }
 }
