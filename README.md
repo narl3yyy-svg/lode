@@ -104,7 +104,8 @@ light theme that follows your system:
   for everything, choosing the best method for each kind of data automatically. You choose the
   recovery data and an optional password, with a strength meter. Every new archive is **read
   back from disk and verified** before Lode reports success, so a failing drive is caught
-  immediately.
+  immediately. The result is short and clear: a green check, the size before and after side by
+  side, and buttons to open the archive or show it in its folder.
 * **Opens other archives too:** zip, 7z, rar, tar (.gz, .xz, .zst, .bz2, …), single .gz/.xz/.zst
   files, ISO images, cpio, cab, deb, lha and more, through the system's libarchive (the same
   library KDE's Ark uses). Browse them, extract all or a selection, *Test* their checksums,
@@ -127,13 +128,17 @@ light theme that follows your system:
   together with the contents: without the password nobody can even see the list of files.
   Use *Protect with a password* when creating an archive, or *Compress with password…* in the
   right-click menu.
-* **First-run setup wizard** that explains what Lode does and lets you choose your default
-  compression, recovery data and whether Lode is added to the app menu and the right-click menu.
-  Everything can be changed later in **Settings**.
+* **Opens where you work.** New windows, including *Open with Lode* and the right-click
+  progress windows, open on the screen where you last used Lode instead of the first monitor,
+  and the main window remembers its size.
+* **First-run setup wizard** that explains what Lode does and lets you choose the recovery data
+  and whether Lode is added to the app menu and the right-click menu. Everything can be changed
+  later in **Settings**.
 
 <div align="center">
-<img src="docs/screenshots/wizard.png" alt="Setup wizard: welcome" width="49%">
-<img src="docs/screenshots/wizard-integration.png" alt="Setup wizard: right-click menu option" width="49%">
+<img src="docs/screenshots/created.png" alt="Lode: archive created and verified" width="32%">
+<img src="docs/screenshots/wizard.png" alt="Setup wizard: welcome" width="32%">
+<img src="docs/screenshots/wizard-integration.png" alt="Setup wizard: right-click menu option" width="32%">
 </div>
 
 ## Install
@@ -196,7 +201,7 @@ Photos, videos, music, game data and other archives (zip, 7z, …) are **already
 compressor can shrink them much: on such data zstd and xz save about 1 %. Lode notices this,
 stores the data as it is (only spending effort where it pays off), and adds the recovery data
 you chose. The archive is then about the original size plus that recovery data (3 % by default).
-Lode's result window tells you when this is the case.
+Lode's result window shows the size before and after, so you can see it at a glance.
 
 ### Lode and Ark
 
