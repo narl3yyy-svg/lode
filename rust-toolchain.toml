@@ -1,0 +1,9 @@
+# The exact Rust release Lode is built and tested with. rustup installs it
+# automatically; every Rust release stays downloadable from the Rust project
+# (https://static.rust-lang.org), so this build can be repeated years later.
+# Newer Rust releases also build Lode (Rust keeps old code compiling); the
+# library and command-line tool need at least Rust 1.85.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"
