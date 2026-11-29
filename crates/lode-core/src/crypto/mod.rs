@@ -17,8 +17,17 @@
 //!   archives is detected.
 
 use crate::zeroize::{Zeroize, Zeroizing};
-use chacha20poly1305::aead::{AeadInPlace, KeyInit};
-use chacha20poly1305::{Key, Tag, XChaCha20Poly1305, XNonce};
+pub mod aes;
+pub mod argon2;
+pub mod base64;
+pub mod bcrypt;
+pub mod blake2b;
+mod blowfish_tables;
+pub mod chacha;
+pub mod sha2;
+pub mod x25519;
+
+use chacha::{xchacha20poly1305_open, xchacha20poly1305_seal};
 
 use crate::bytes::{ByteReader, ByteWriter};
 use crate::error::{Error, Result};
@@ -82,13 +91,9 @@ impl KdfParams {
     }
 
     fn derive(&self, password: &[u8], salt: &[u8; 16]) -> Result<Zeroizing<[u8; 32]>> {
-        use argon2::{Algorithm, Argon2, Params, Version};
         self.validate()?;
-        let params = Params::new(self.m_kib, self.t, self.p, Some(32))
-            .map_err(|e| Error::InvalidArgument(format!("argon2: {e}")))?;
-        let a = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
         let mut out = Zeroizing::new([0u8; 32]);
-        a.hash_password_into(password, salt, &mut *out).map_err(|e| Error::InvalidArgument(format!("argon2: {e}")))?;
+        argon2::argon2id(password, salt, &[], &[], self.m_kib, self.t, self.p, &mut *out);
         Ok(out)
     }
 }
@@ -172,10 +177,7 @@ impl Keys {
         let key = self.record.as_ref().ok_or_else(|| Error::InvalidArgument("archive is not encrypted".into()))?;
         let nonce: [u8; NONCE_LEN] = random_array()?;
         buf[start - NONCE_LEN..start].copy_from_slice(&nonce);
-        let cipher = XChaCha20Poly1305::new(Key::from_slice(&key[..]));
-        let tag = cipher
-            .encrypt_in_place_detached(XNonce::from_slice(&nonce), aad, &mut buf[start..])
-            .map_err(|_| Error::InvalidArgument("encryption failed".into()))?;
+        let tag = xchacha20poly1305_seal(key, &nonce, aad, &mut buf[start..]);
         buf.extend_from_slice(&tag);
         Ok(())
     }
@@ -189,21 +191,18 @@ impl Keys {
         let (nonce, rest) = sealed.split_at(NONCE_LEN);
         let (ct, tag) = rest.split_at(rest.len() - TAG_LEN);
         let mut out = ct.to_vec();
-        let cipher = XChaCha20Poly1305::new(Key::from_slice(&key[..]));
-        cipher
-            .decrypt_in_place_detached(XNonce::from_slice(nonce), aad, &mut out, Tag::from_slice(tag))
-            .map_err(|_| Error::AuthFailed(what.to_string()))?;
+        let (nonce, tag) = (nonce.try_into().unwrap(), tag.try_into().unwrap());
+        if !xchacha20poly1305_open(key, nonce, aad, &mut out, tag) {
+            return Err(Error::AuthFailed(what.to_string()));
+        }
         Ok(out)
     }
 }
 
 fn wrap(kek: &[u8; 32], dk: &DataKey, aad: &[u8]) -> Result<([u8; NONCE_LEN], [u8; 48])> {
     let nonce: [u8; NONCE_LEN] = random_array()?;
-    let cipher = XChaCha20Poly1305::new(Key::from_slice(kek));
     let mut buf = *dk.0;
-    let tag = cipher
-        .encrypt_in_place_detached(XNonce::from_slice(&nonce), aad, &mut buf)
-        .map_err(|_| Error::InvalidArgument("key wrapping failed".into()))?;
+    let tag = xchacha20poly1305_seal(kek, &nonce, aad, &mut buf);
     let mut out = [0u8; 48];
     out[..32].copy_from_slice(&buf);
     out[32..].copy_from_slice(&tag);
@@ -212,13 +211,10 @@ fn wrap(kek: &[u8; 32], dk: &DataKey, aad: &[u8]) -> Result<([u8; NONCE_LEN], [u
 }
 
 fn unwrap(kek: &[u8; 32], nonce: &[u8; NONCE_LEN], wrapped: &[u8; 48], aad: &[u8]) -> Option<DataKey> {
-    let cipher = XChaCha20Poly1305::new(Key::from_slice(kek));
     let mut buf = Zeroizing::new([0u8; 32]);
     buf.copy_from_slice(&wrapped[..32]);
-    cipher
-        .decrypt_in_place_detached(XNonce::from_slice(nonce), aad, &mut buf[..], Tag::from_slice(&wrapped[32..]))
-        .ok()?;
-    Some(DataKey(buf))
+    let tag: &[u8; 16] = wrapped[32..].try_into().unwrap();
+    xchacha20poly1305_open(kek, nonce, aad, &mut buf[..], tag).then_some(DataKey(buf))
 }
 
 /// A key slot stored in the archive header.
@@ -267,17 +263,16 @@ impl KeySlot {
     }
 
     pub fn new_recipient(dk: &DataKey, recipient: &PublicKey, archive_id: &[u8; 16]) -> Result<Self> {
-        let eph_secret = x25519_dalek::StaticSecret::from(random_array::<32>()?);
-        let eph_pub = x25519_dalek::PublicKey::from(&eph_secret);
-        let their = x25519_dalek::PublicKey::from(recipient.0);
-        let shared = eph_secret.diffie_hellman(&their);
-        if !shared.was_contributory() {
+        let eph_secret = Zeroizing::new(random_array::<32>()?);
+        let eph_pub = x25519::x25519_base(&eph_secret);
+        let shared = Zeroizing::new(x25519::x25519(&eph_secret, &recipient.0));
+        if shared.iter().all(|&b| b == 0) {
             return Err(Error::InvalidArgument("invalid recipient public key".into()));
         }
-        let kek = Self::x25519_kek(shared.as_bytes(), eph_pub.as_bytes(), &recipient.0);
-        let aad = Self::aad(archive_id, &Self::recipient_prefix(eph_pub.as_bytes(), &recipient.0));
+        let kek = Self::x25519_kek(&shared, &eph_pub, &recipient.0);
+        let aad = Self::aad(archive_id, &Self::recipient_prefix(&eph_pub, &recipient.0));
         let (nonce, wrapped) = wrap(&kek, dk, &aad)?;
-        Ok(KeySlot::Recipient { ephemeral: *eph_pub.as_bytes(), nonce, wrapped })
+        Ok(KeySlot::Recipient { ephemeral: eph_pub, nonce, wrapped })
     }
 
     fn x25519_kek(shared: &[u8; 32], eph: &[u8; 32], recipient: &[u8; 32]) -> Zeroizing<[u8; 32]> {
@@ -304,14 +299,13 @@ impl KeySlot {
                 Ok(unwrap(&kek, nonce, wrapped, &aad))
             }
             (KeySlot::Recipient { ephemeral, nonce, wrapped }, Credential::Secret(sk)) => {
-                let secret = x25519_dalek::StaticSecret::from(*sk.0);
-                let mine = x25519_dalek::PublicKey::from(&secret);
-                let shared = secret.diffie_hellman(&x25519_dalek::PublicKey::from(*ephemeral));
-                if !shared.was_contributory() {
+                let mine = x25519::x25519_base(&sk.0);
+                let shared = Zeroizing::new(x25519::x25519(&sk.0, ephemeral));
+                if shared.iter().all(|&b| b == 0) {
                     return Ok(None);
                 }
-                let kek = Self::x25519_kek(shared.as_bytes(), ephemeral, mine.as_bytes());
-                let aad = Self::aad(archive_id, &Self::recipient_prefix(ephemeral, mine.as_bytes()));
+                let kek = Self::x25519_kek(&shared, ephemeral, &mine);
+                let aad = Self::aad(archive_id, &Self::recipient_prefix(ephemeral, &mine));
                 Ok(unwrap(&kek, nonce, wrapped, &aad))
             }
             _ => Ok(None),
@@ -449,11 +443,7 @@ impl PublicKey {
     /// Montgomery curve). Rejects invalid and small-order points.
     pub fn from_ed25519(ed: &[u8; 32]) -> Result<Self> {
         let bad = || Error::InvalidArgument("invalid ed25519 public key".into());
-        let point = curve25519_dalek::edwards::CompressedEdwardsY(*ed).decompress().ok_or_else(bad)?;
-        if point.is_small_order() {
-            return Err(bad());
-        }
-        Ok(Self(point.to_montgomery().to_bytes()))
+        x25519::ed25519_to_x25519(ed).map(Self).ok_or_else(bad)
     }
 }
 
@@ -469,8 +459,7 @@ impl SecretKey {
     }
 
     pub fn public(&self) -> PublicKey {
-        let s = x25519_dalek::StaticSecret::from(*self.0);
-        PublicKey(*x25519_dalek::PublicKey::from(&s).as_bytes())
+        PublicKey(x25519::x25519_base(&self.0))
     }
 
     /// Text form, as written to key files.
@@ -481,8 +470,7 @@ impl SecretKey {
     /// The X25519 secret matching [`PublicKey::from_ed25519`]: the first half
     /// of SHA-512 of the Ed25519 seed (clamped when used).
     pub fn from_ed25519_seed(seed: &[u8; 32]) -> Self {
-        use sha2::Digest;
-        let h = Zeroizing::new(<[u8; 64]>::from(sha2::Sha512::digest(seed)));
+        let h = Zeroizing::new(sha2::sha512(seed));
         let mut k = Zeroizing::new([0u8; 32]);
         k.copy_from_slice(&h[..32]);
         Self(k)

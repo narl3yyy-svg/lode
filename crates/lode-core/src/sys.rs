@@ -182,7 +182,7 @@ pub fn umask() -> u32 {
     unsafe {
         let m = c_umask(0o022);
         c_umask(m);
-        m as u32
+        m
     }
 }
 
