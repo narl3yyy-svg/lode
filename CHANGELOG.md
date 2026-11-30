@@ -4,6 +4,12 @@ All notable changes to Lode are documented here. The project follows
 [Semantic Versioning](https://semver.org/). The on-disk format has its own version
 number, documented in [docs/FORMAT.md](docs/FORMAT.md).
 
+## [0.6.1] - 2026-11-29
+
+### Changed
+- Desktop app: in the *Extract to* and *Save archive* dialogs, **+ New folder** moved from
+  the top bar to the bottom left, where it replaces the hint text.
+
 ## [0.6.0] - 2026-11-29
 
 ### Removed

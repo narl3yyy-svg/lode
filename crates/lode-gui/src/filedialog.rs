@@ -403,11 +403,6 @@ impl FileDialog {
                     {
                         nav = parent;
                     }
-                    if self.can_create_folders()
-                        && theme::toolbar_button(ui, "+  New folder").on_hover_text("Create a folder here").clicked()
-                    {
-                        self.start_new_folder(String::new());
-                    }
                     match &mut self.editing_path {
                         Some(text) => {
                             let r = ui.add(egui::TextEdit::singleline(text).desired_width(f32::INFINITY));
@@ -705,12 +700,17 @@ impl FileDialog {
                     ui.label(RichText::new(e.as_str()).color(p.danger));
                 }
                 ui.horizontal(|ui| {
-                    let hint = match &self.kind {
-                        Kind::Add { .. } => "Ctrl+click to select several. Double-click a folder to open it.",
-                        Kind::Folder { .. } => "Open the folder you want, or select one, then confirm.",
-                        _ => "Double-click a folder to open it.",
-                    };
-                    theme::muted(ui, hint);
+                    // Bottom left: "New folder" where the result is a place to
+                    // write to, otherwise a short hint.
+                    if self.can_create_folders() {
+                        if theme::toolbar_button(ui, "+  New folder").on_hover_text("Create a folder here").clicked() {
+                            self.start_new_folder(String::new());
+                        }
+                    } else if matches!(self.kind, Kind::Add { .. }) {
+                        theme::muted(ui, "Ctrl+click to select several. Double-click a folder to open it.");
+                    } else {
+                        theme::muted(ui, "Double-click a folder to open it.");
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let label = self.primary_label();
                         if theme::primary(ui, &label, self.can_accept()).clicked() {
