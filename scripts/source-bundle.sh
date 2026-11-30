@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Make dist/lode-VERSION-source.tar.xz: Lode's source plus the source of
-# every crate the desktop app uses, so Lode builds with no internet access.
+# Make dist/lode-VERSION-source.tar.xz and dist/lode-VERSION-source.zip (the
+# same files): Lode's source plus the source of every crate the desktop app
+# uses, so Lode builds with no internet access.
 # (The library and the command-line tool need no crates at all.)
 #
 # Crates that only other operating systems use (Windows, macOS, the web)
@@ -79,5 +80,7 @@ TXT
 mkdir -p dist
 echo "Compressing..."
 tar -C "$work" -cf - "$name" | xz -T0 -9 > "dist/$name.tar.xz"
-(cd dist && sha256sum "$name.tar.xz" > "$name.tar.xz.sha256")
-ls -lh "dist/$name.tar.xz"
+rm -f "dist/$name.zip"
+(cd "$work" && zip -q -X -r -9 -y "$OLDPWD/dist/$name.zip" "$name")
+(cd dist && sha256sum "$name.tar.xz" > "$name.tar.xz.sha256" && sha256sum "$name.zip" > "$name.zip.sha256")
+ls -lh "dist/$name.tar.xz" "dist/$name.zip"

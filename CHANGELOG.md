@@ -4,6 +4,38 @@ All notable changes to Lode are documented here. The project follows
 [Semantic Versioning](https://semver.org/). The on-disk format has its own version
 number, documented in [docs/FORMAT.md](docs/FORMAT.md).
 
+## [0.6.0] - 2026-11-29
+
+### Removed
+- **The fast and smallest modes.** Lode has one compression setting: strong zstd after
+  the best filter for each block. There is nothing to choose, in the desktop app or on
+  the command line.
+  - Command line: `--mode`, `--fast`, `--smallest` and `--level` are gone.
+  - Library: `codec::Mode`, `codec::CodecSettings` and `WriteOptions::codec` are gone.
+  - Archives made in those modes still open, verify, extract and repair: every codec of
+    format v1 is still read, including LCM context mixing.
+
+### Changed
+- Compression uses every CPU core on small and medium inputs too. Each block is
+  compressed by one thread, so the block size now follows the amount of data: 16 MiB as
+  before once there is about 16 MiB per thread, down to 4 MiB below that. On a 93 MB set of
+  source code and programs, creating an archive takes 1.3 s instead of 3.4 s on 20
+  threads, and the archive is 1.4 % larger. The format is unchanged.
+
+### Added
+- Every release has `lode-VERSION-source.zip`: the same files as the `.tar.xz` (the
+  source with every crate the desktop app needs, building without internet access).
+  Release notes come from this changelog.
+
+### Fixed
+- Desktop app: a `.lode` archive without encryption could not be opened (since 0.4.0).
+  *Open an archive…*, double-clicking, dropping it on the window, the recent list and
+  the right-click *Extract here*, *Extract to…* and *Verify archive* all did nothing, with
+  no error. Encrypted archives and other formats were not affected. An unexpected "wrong
+  password" now always shows an error instead of being ignored.
+- `lode help COMMAND` printed the general help instead of that command's options
+  (since 0.5.0).
+
 ## [0.5.0] - 2026-11-29
 
 ### Changed

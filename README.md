@@ -6,7 +6,7 @@
 
 **Deduplicating, self-healing, encrypted archives for Linux.**
 
-One file. Every byte of metadata. Smaller than 7-Zip. Repairs itself.
+One file. Every byte of metadata. Repairs itself.
 
 [![CI](https://github.com/narl3yyy-svg/lode/actions/workflows/ci.yml/badge.svg)](https://github.com/narl3yyy-svg/lode/actions/workflows/ci.yml)
 [![License: GPL v3](https://img.shields.io/badge/license-GPLv3-blue.svg)](LICENSE)
@@ -20,7 +20,7 @@ One file. Every byte of metadata. Smaller than 7-Zip. Repairs itself.
 ---
 
 Lode combines ideas that until now lived in separate tools into a single archive format:
-**zstd's speed**, a **context-mixing compressor that beats xz and 7-Zip**, **content-defined
+**zstd compression with filters chosen per block**, **content-defined
 deduplication** like borg and restic, **RAR-style recovery records** (on by default),
 **authenticated encryption that hides file names**, and **full Linux metadata**. The archive
 understands the data it stores, assumes the disk will eventually fail, and assumes someone
@@ -41,7 +41,7 @@ Content: OK (15 records, 13140 entries, 93.0 MiB verified)
 
 | | |
 |---|---|
-| 🧠 **Adaptive compression** | Every block is routed to the codec that works best for it: zstd with long-distance matching, the **LCM** context-mixing compressor for maximum ratio, branch-converting **x86/ARM64 filters** for executables, **delta filters** for raw tables and audio, and *store* for data that is already compressed. Decided by real trial compression, not guesswork. |
+| 🧠 **Adaptive compression** | One setting, nothing to choose: every block gets the treatment that works best for it. Strong zstd, branch-converting **x86/ARM64 filters** for executables, **delta filters** for raw tables and audio, and *store* for data that is already compressed. Decided by real trial compression, not guesswork. |
 | ♻️ **Deduplication** | Content-defined chunking with BLAKE3 identifiers. Ten copies of a file, or this week's backup next to last week's, cost almost nothing. |
 | 🛟 **Self-healing** | Interleaved Reed–Solomon recovery data (3 % by default) rebuilds damaged sectors, torn writes and bit rot in place with `lode repair`. Shard-level hashes find damage exactly. |
 | 🔐 **Encryption** | XChaCha20-Poly1305 for every record, Argon2id for passwords, **SSH ed25519 keys** or X25519 public keys for write-only backup servers. File names, sizes and structure are encrypted too. Tampering is detected, never silently ignored. |
@@ -54,39 +54,36 @@ Content: OK (15 records, 13140 entries, 93.0 MiB verified)
 
 ## Benchmarks
 
-98 MiB corpus: Rust crate sources (5,300 files) plus six system binaries (git, python,
+78 MiB of files: Rust crate sources (5,700 files) plus six system programs (git, python,
 perl, vim, gcc, ssh). 20-thread desktop CPU, warm cache. Lode archives include 3 % recovery
-data unless noted. Every result was extracted and verified byte-identical.
+data unless noted. Every result was extracted and checked byte for byte against the
+original.
 
 | Tool | Size | Ratio | Compress | Extract |
 |---|---:|---:|---:|---:|
-| `tar` + `zstd -3` | 19.90 MiB | 4.93 : 1 | 0.14 s | 0.11 s |
-| `tar` + `zstd -19` | 14.79 MiB | 6.64 : 1 | 12.2 s | 0.12 s |
-| `tar` + `xz -9` | 13.97 MiB | 7.03 : 1 | 28.5 s | 0.45 s |
-| `7z -mx9` | 13.07 MiB | 7.51 : 1 | 16.7 s | 0.53 s |
-| **`lode --fast`** | 19.97 MiB | 4.92 : 1 | **0.20 s** | **0.14 s** |
-| **`lode`** (balanced, default) | 17.43 MiB | 5.63 : 1 | **0.70 s** | **0.16 s** |
-| **`lode --smallest`** | **12.49 MiB** | **7.86 : 1** | 30 s | 28 s |
-| **`lode --smallest -r 0`** (no recovery) | **12.01 MiB** | **8.18 : 1** | 30 s | 28 s |
+| `tar` + `zstd -3` | 19.02 MiB | 4.10 : 1 | 0.10 s | 0.10 s |
+| `tar` + `zstd -19` | 14.85 MiB | 5.24 : 1 | 9.3 s | 0.07 s |
+| `tar` + `xz -9` | 13.98 MiB | 5.57 : 1 | 22.6 s | 0.45 s |
+| `7z -mx9` | 13.08 MiB | 5.96 : 1 | 12.5 s | 0.48 s |
+| **`lode`** | 17.85 MiB | 4.36 : 1 | 1.3 s | 0.16 s |
+| **`lode -r 0`** (no recovery data) | 17.18 MiB | 4.53 : 1 | 1.3 s | 0.17 s |
 
-* **Default mode** is 12 % smaller than `zstd -3` at the same order of speed, while also
-  deduplicating, verifying and carrying recovery data.
-* **`--smallest`** beats every other tool tested, *even with its 3 % recovery data
-  included*: 4.5 % smaller than 7-Zip, 11 % smaller than xz, 16 % smaller than `zstd -19`.
-  Without recovery data it is 8 % smaller than 7-Zip and 14 % smaller than xz. It uses
-  context mixing, so extraction is as slow as compression. That is the trade-off this flag
-  chooses; the default mode extracts at zstd speed.
+* Lode is 6 % smaller than `zstd -3` **with** its recovery data, and extracts about as
+  fast. The archive also deduplicates, can repair itself, and is checked file by file.
+* xz and 7-Zip make smaller files, at 10–17 times the time and with slower extraction;
+  they cannot repair damage or deduplicate. Lode has one setting for everything, made to
+  be quick in both directions.
 
-**Deduplication** (two copies of the same corpus, 224 MiB):
+**Deduplication** (two copies of the same files, 156 MiB):
 
 | Tool | Size | Time |
 |---|---:|---:|
-| `tar` + `zstd -19` | 29.58 MiB | 12.4 s |
-| `7z -mx9` | 13.78 MiB | 40.0 s |
-| **`lode`** (default) | 17.58 MiB: **the second copy costs 0.15 MiB** | **0.77 s** |
+| `tar` + `zstd -19` | 29.72 MiB | 12.9 s |
+| `7z -mx9` | 13.78 MiB | 30 s |
+| **`lode`** | 17.81 MiB: **the second copy costs nothing** | **2.0 s** |
 
 **Incremental backup:** after editing 20 source files, `lode a --snapshot` took
-**0.07 s** and grew the archive by 380 KiB.
+**0.07 s** and grew the archive by 393 KiB.
 
 Reproduce with [`scripts/bench.sh`](scripts/bench.sh) on your own data.
 
@@ -100,8 +97,8 @@ Reproduce with [`scripts/bench.sh`](scripts/bench.sh) on your own data.
 A clean, modern desktop application for KDE Plasma (and other Linux desktops) with a dark and
 light theme that follows your system:
 
-* **Create archives** by dropping files on the window. Lode uses its **Balanced** compression
-  for everything, choosing the best method for each kind of data automatically. You choose the
+* **Create archives** by dropping files on the window. Lode has one compression setting
+  for everything and chooses the best method for each kind of data automatically. You choose the
   recovery data and how it is locked: a password (with a strength meter), an **SSH key**, or
   both. Every new archive is **read
   back from disk and verified** before Lode reports success, so a failing drive is caught
@@ -184,6 +181,21 @@ installer installed for Lode. It records them in `~/.local/share/lode/install.ma
 software you already had is never removed. Your `.lode` archives are never touched. Use
 `--keep-deps` to keep Rust and the system packages.
 
+### From a release download (no git, no internet needed to build)
+
+Each [release](https://github.com/narl3yyy-svg/lode/releases) has
+`lode-VERSION-source.zip`: the complete source together with every crate the desktop app
+needs. Unpack it and run the installer as above:
+
+```bash
+unzip lode-0.6.0-source.zip
+cd lode-0.6.0-source
+./install.sh
+```
+
+The release also has a static `lode` binary (`lode-vVERSION-x86_64-linux.tar.gz`) for the
+command line alone: unpack it and put `lode` anywhere on your `PATH`.
+
 ### Command line only (any Linux)
 
 ```bash
@@ -251,9 +263,6 @@ lode c -R ~/keys/laptop_ed25519.pub secrets.lode ~/Documents/taxes
 lode x -i ~/keys/laptop_ed25519 secrets.lode -C ~/restore
 lode c -e -R "ssh-ed25519 AAAA… friend@laptop" shared.lode ./photos   # password or key
 
-# Maximum compression (slow, symmetric)
-lode c --smallest dataset.lode ./corpus
-
 # Verify everything: recovery data, checksums, decryption, every chunk
 lode t backup.lode
 
@@ -302,7 +311,7 @@ Run `lode help <command>` for all options.
 ```
 files ─► scan ─► chunk ─► dedup ─► classify ─► group ─► filter+compress ─► encrypt ─► seal
         lstat   content   BLAKE3   magic,      per-     trial-selected     XChaCha20  Reed-Solomon
-        xattrs  defined   ids      entropy     class    zstd / LCM /       Poly1305   recovery,
+        xattrs  defined   ids      entropy     class    zstd /             Poly1305   recovery,
         ACLs    (gear)             ELF/PE      solid    x86 / delta /                 Merkle root
                                                blocks   store
 ```
@@ -320,25 +329,23 @@ sizes reveal nothing about the plaintext.
 chunk already stored, in this generation or any earlier one, is referenced instead of stored.
 
 **4. Classification and grouping.** Files are classified as text, binary, x86 or ARM64 code,
-or already compressed. Same-class data is packed into semi-solid blocks (8–32 MiB), sorted by
-extension. You get most of the gain of solid compression, but damage stays local and a single
+or already compressed. Same-class data is packed into semi-solid blocks, sorted by
+extension. Blocks are 16 MiB, or as small as 4 MiB when there is little data, so that every
+CPU core has a block to compress. You get most of the gain of solid compression, but damage stays local and a single
 file can be read without decoding the whole archive.
 
-**5. Codec selection.** Per block, by trial compression on samples (or, with `--smallest`,
-on the whole block):
+**5. Codec selection.** Per block, by trial compression on samples:
 
 | Data | Treatment |
 |---|---|
 | Already compressed (JPEG, video, zip...) | detected and stored, no CPU wasted |
 | Executables | reversible x86 `CALL`/`JMP` or ARM64 `BL` address conversion, then compression |
 | Raw tables, audio, images | delta filter (stride chosen by trial) |
-| Everything | zstd with long-distance matching; with `--smallest`, also **LCM** |
+| Everything else | zstd at level 12 |
 
-**LCM** (Lode Context Mixing) is Lode's own compressor for `--smallest`. Ten context models
-(orders 0–6, word, word bigram, column, sparse) and a match model each predict every bit. Each
-model slot keeps a fast and a slow probability estimator, and two gated logistic mixers learn
-online which predictions to trust. Two SSE stages refine the result and a binary arithmetic
-coder emits it. It's all integer arithmetic, so it is bit-exact on every machine.
+Archives from Lode 0.1–0.5 may also contain blocks compressed with **LCM**, the context-mixing
+compressor of their former "smallest" mode. Lode still reads them, and the format spec
+describes LCM completely.
 
 **6. Encryption.** A random data key per archive, wrapped in password slots (Argon2id, 256 MiB)
 and/or X25519 public-key slots (Lode keys or SSH ed25519 keys). Every record is sealed with XChaCha20-Poly1305, bound to the
@@ -385,14 +392,15 @@ that its source alone is enough:
   - the OpenSSH key format;
   - the Reed–Solomon recovery code.
 * **A complete specification.** [docs/FORMAT.md](docs/FORMAT.md) describes every byte and
-  every algorithm, including Lode's own context-mixing codec, so another program could read
+  every algorithm, including the context-mixing codec of earlier releases, so another program could read
   `.lode` files from the document alone.
 * **Old archives keep working.** Archives written by earlier releases are kept in the
   repository (`crates/lode-core/tests/corpus`). Every build must extract them byte for byte,
   decrypt them and repair them after damage.
-* **Builds without the internet.** Each release includes `lode-VERSION-source.tar.xz`: the
-  source plus that of every crate the desktop app's window toolkit uses. It builds with
-  `cargo build --release --offline` (see `BUILDING-OFFLINE.md` inside).
+* **Builds without the internet.** Each release includes `lode-VERSION-source.zip` (and the
+  same files as `.tar.xz`): the source plus that of every crate the desktop app's window
+  toolkit uses. It builds with `cargo build --release --offline` (see `BUILDING-OFFLINE.md`
+  inside).
   `rust-toolchain.toml` names the exact Rust release used; every Rust release stays
   downloadable from the Rust project.
 * **A binary that runs anywhere.** The static `lode` binary attached to each release needs
@@ -400,7 +408,10 @@ that its source alone is enough:
 
 ## Status and versioning
 
-Lode is at **0.5.0**. Version 0.2 added the desktop app; 0.3 opens other archive formats; 0.4 locks archives with SSH keys; 0.5 removed every third-party dependency from the library and the command line. The on-disk format is **version 1** and
+Lode is at **0.6.0**. Version 0.2 added the desktop app; 0.3 opens other archive formats; 0.4
+locks archives with SSH keys; 0.5 removed every third-party dependency from the library and the
+command line; 0.6 has one compression setting instead of three. The on-disk format is
+**version 1** and
 fully documented. Format changes before 1.0 will remain readable by newer releases or come
 with a migration path. See [CHANGELOG.md](CHANGELOG.md).
 
@@ -412,7 +423,7 @@ with a migration path. See [CHANGELOG.md](CHANGELOG.md).
 * Nautilus (GNOME Files) right-click integration
 * Desktop app: mount from the browser
 * Prune old generations and compact archives
-* Parallel chunk hashing and reading for NVMe-speed `--fast`
+* Faster compression: SIMD match finding in Lode's zstd encoder
 
 ## Contributing
 

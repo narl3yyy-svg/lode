@@ -46,7 +46,7 @@ everything that survived.
 
 Files are split into content-defined **chunks** (gear hash; FastCDC-style normalisation
 narrows the size distribution). A chunk is stored once, however many files or generations
-contain it. Chunks are packed into **semi-solid blocks** of 8–32 MiB per data class, in
+contain it. Chunks are packed into **semi-solid blocks** of 4–16 MiB per data class, in
 extension-sorted order, which yields most of the ratio of fully solid archives (`tar.xz`)
 while keeping random access and damage local to one block.
 
@@ -62,11 +62,20 @@ Most archivers apply one algorithm to everything. Lode decides per block:
    class and decides which block a file joins.
 2. A quick zstd-1 probe on samples detects incompressible data, which is stored as is.
 3. Filters are chosen by trial on samples, and must win by 2 % to be used.
-4. In `--smallest` mode, the entire block is compressed with both zstd-19 and LCM
-   (concurrently) and the smaller one is kept. Sampling misjudges context mixing, because
-   it needs real data to warm up, so this is an exact trial, not an estimate.
+4. The block is compressed with zstd at level 12. Each block is compressed by one
+   thread, so the block size follows the amount of data: 16 MiB once there is about
+   16 MiB per thread, down to 4 MiB for smaller inputs, so that every core has work.
+
+There is one setting, not a choice of modes, so there is nothing to choose and every
+archive is made the same way. Lode 0.1–0.5 also had a fast mode (zstd-3) and a smallest
+mode that tried LCM context mixing on every block, which made extraction as slow as
+compression (1–3 MB/s per core); 0.6 removed both. Every archive they wrote still opens:
+readers support every codec of format v1.
 
 ### LCM, the context-mixing compressor
+
+Lode no longer writes LCM blocks (see above), but reads them, so it stays part of the
+format and is specified in FORMAT.md, appendix A.
 
 LCM predicts one bit at a time from ten context models plus a long-range match model:
 
@@ -179,8 +188,9 @@ that, so it can never remove software the user already had.
 
 * The format is more complex than tar's, which is why it has a specification and an
   extensive test suite.
-* `--smallest` is slow in both directions because context mixing is symmetric. The default
-  mode is designed to be the right choice almost always.
+* One compression setting for everything: it is not the smallest possible archive (in the
+  README's benchmark xz and 7-Zip are 19–24 % smaller, taking 10–17 times as long), but it
+  is quick in both directions and needs no decisions.
 * Recovery data protects against media damage, not deletion: keep backups in more than
   one place.
 * Incremental snapshots skip files whose size, mtime, ctime, inode and device are unchanged

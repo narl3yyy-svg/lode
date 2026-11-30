@@ -4,6 +4,7 @@
 set -euo pipefail
 src=${1:?usage: bench.sh DIR [lode-binary]}
 lode=${2:-lode}
+case $lode in */*) lode=$(cd "$(dirname "$lode")" && pwd)/$(basename "$lode") ;; esac
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 src=$(cd "$src" && pwd)
@@ -32,9 +33,9 @@ if command -v 7z >/dev/null; then
   x=$(time_it 7z x -o"$work/x7" "$work/a.7z")
   row "7z -mx9" "$(size "$work/a.7z")" "$c" "$x"
 fi
-for mode in fast balanced smallest; do
-  c=$(time_it "$lode" c -q --mode "$mode" "$work/$mode.lode" "$name")
-  x=$(time_it "$lode" x -q "$work/$mode.lode" -C "$work/x-$mode")
-  diff -r "$name" "$work/x-$mode/$name" >/dev/null || { echo "MISMATCH in $mode" >&2; exit 1; }
-  row "lode --mode $mode" "$(size "$work/$mode.lode")" "$c" "$x"
+for r in 3 0; do
+  c=$(time_it "$lode" c -q -r "$r" "$work/r$r.lode" "$name")
+  x=$(time_it "$lode" x -q "$work/r$r.lode" -C "$work/x-r$r")
+  diff -r "$name" "$work/x-r$r/$name" >/dev/null || { echo "MISMATCH (recovery $r %)" >&2; exit 1; }
+  row "lode -r $r" "$(size "$work/r$r.lode")" "$c" "$x"
 done

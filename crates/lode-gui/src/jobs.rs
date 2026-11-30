@@ -193,7 +193,9 @@ pub fn open_with_ssh(
                 }
             }
         }
-        if creds.is_empty() {
+        // A passphrase was given for locked keys but unlocked none of them.
+        // (No credentials at all is fine: the archive may not be encrypted.)
+        if creds.is_empty() && !locked.is_empty() {
             return Outcome::WrongPassword;
         }
         open_now(path, &creds)
@@ -477,12 +479,7 @@ pub fn convert(ctx: &egui::Context, path: PathBuf, pw: Option<Zeroizing<Vec<u8>>
         if inputs.is_empty() {
             return Outcome::Failed("The archive is empty.".into());
         }
-        let mut opts = WriteOptions {
-            codec: crate::config::Config::codec(),
-            recovery_ppm,
-            cancel: Some(cancel),
-            ..Default::default()
-        };
+        let mut opts = WriteOptions { recovery_ppm, cancel: Some(cancel), ..Default::default() };
         if let Some(p) = &pw {
             opts.passwords.push(p.clone());
         }
@@ -570,6 +567,42 @@ mod tests {
         let parent = d.file_name().unwrap().to_string_lossy().into_owned();
         assert_eq!(suggest_output(&[d.join("report.pdf"), d.join("photos")]), d.join(format!("{parent}.lode")));
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Run a job to completion.
+    fn finish(job: Job) -> Outcome {
+        loop {
+            if let Some(o) = job.poll() {
+                return o;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn corpus(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../lode-core/tests/corpus").join(name)
+    }
+
+    #[test]
+    fn opening_archives() {
+        let ctx = egui::Context::default();
+        let opened = |o: Outcome| matches!(o, Outcome::Opened(ref a) if !a.view.is_empty());
+        // Not encrypted: opens with no credentials at all.
+        assert!(opened(finish(open(&ctx, corpus("balanced.lode"), Vec::new()))));
+        // Encrypted (password, or either of two SSH keys).
+        let ssh = corpus("ssh.lode");
+        let pw = |p: &[u8]| Credential::Password(Zeroizing::new(p.to_vec()));
+        assert!(opened(finish(open(&ctx, ssh.clone(), vec![pw(b"lode corpus password")]))));
+        assert!(matches!(finish(open(&ctx, ssh.clone(), vec![pw(b"wrong")])), Outcome::WrongPassword));
+        // (The app asks for a password before it gets here; without one it is an error.)
+        assert!(matches!(finish(open(&ctx, ssh.clone(), Vec::new())), Outcome::Failed(m) if m.contains("password")));
+        // A passphrase-protected SSH key: unlocked in the job.
+        let locked = vec![corpus("keys/ssh_locked")];
+        let pass = |p: &[u8]| Some(Zeroizing::new(p.to_vec()));
+        let job = open_with_ssh(&ctx, ssh.clone(), Vec::new(), locked.clone(), pass(b"lode corpus passphrase"));
+        assert!(opened(finish(job)));
+        let job = open_with_ssh(&ctx, ssh, Vec::new(), locked, pass(b"wrong passphrase"));
+        assert!(matches!(finish(job), Outcome::WrongPassword));
     }
 
     fn tempfile_dir() -> PathBuf {

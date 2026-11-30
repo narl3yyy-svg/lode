@@ -175,3 +175,21 @@ fn other_formats_list_and_extract() {
     run(&["x", "-q", s(&arc), "src/sub", "-C", s(&part)]);
     assert!(part.join("src/sub/b.bin").exists() && !part.join("src/a.txt").exists());
 }
+
+#[test]
+fn help_for_each_command() {
+    for args in [&["help", "create"][..], &["help", "c"], &["create", "--help"]] {
+        let out = lode().args(args).output().unwrap();
+        assert!(out.status.success());
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.starts_with("Create a new archive."), "{args:?}: {text}");
+        assert!(text.contains("--recovery"));
+    }
+    let out = lode().args(["help"]).output().unwrap();
+    assert!(String::from_utf8(out.stdout).unwrap().contains("Commands:"));
+    assert!(!lode().args(["help", "nope"]).output().unwrap().status.success());
+    // The compression modes are gone; their options are refused.
+    for opt in ["--fast", "--smallest", "--mode=fast", "--level=3"] {
+        assert!(!lode().args(["c", opt, "x.lode", "."]).output().unwrap().status.success(), "{opt}");
+    }
+}

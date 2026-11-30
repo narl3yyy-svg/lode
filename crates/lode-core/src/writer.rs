@@ -28,7 +28,7 @@ use crate::zeroize::Zeroizing;
 use crate::catalog::{encode_catalog, ChunkRef, DataInfo, Entry, Generation, Index, Kind, RecordInfo, Segment};
 use crate::chunker::{ChunkParams, Chunker};
 use crate::classify::{classify, Class};
-use crate::codec::{encode_block, CodecSettings, Mode};
+use crate::codec::encode_block;
 use crate::crypto::{random_array, Credential, DataKey, KdfParams, KeySlot, Keys, PublicKey};
 use crate::error::{Error, IoContext, Result};
 use crate::format::{
@@ -53,13 +53,12 @@ pub struct Progress {
 /// Options for [`create`] and [`append`].
 #[derive(Clone)]
 pub struct WriteOptions {
-    pub codec: CodecSettings,
     /// Worker threads (0 = number of CPUs).
     pub threads: usize,
     /// Approximate memory budget for in-flight blocks, in bytes.
     pub memory_limit: usize,
     pub chunk: ChunkParams,
-    /// Target uncompressed size of a solid block (0 = mode default).
+    /// Target uncompressed size of a solid block (0 = the default, 16 MiB).
     pub block_size: usize,
     /// Recovery data as parts per million of the archive (0 disables).
     pub recovery_ppm: u32,
@@ -78,7 +77,6 @@ pub struct WriteOptions {
 impl Default for WriteOptions {
     fn default() -> Self {
         Self {
-            codec: CodecSettings::default(),
             threads: 0,
             memory_limit: 2 << 30,
             chunk: ChunkParams::default(),
@@ -97,22 +95,30 @@ impl Default for WriteOptions {
 }
 
 impl WriteOptions {
-    fn block_target(&self) -> usize {
-        if self.block_size > 0 {
-            return self.block_size.clamp(1 << 20, 128 << 20);
-        }
-        match self.codec.mode {
-            Mode::Fast => 8 << 20,
-            Mode::Balanced => 16 << 20,
-            Mode::Smallest => 32 << 20,
+    fn threads_wanted(&self) -> usize {
+        let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        if self.threads == 0 {
+            cpus
+        } else {
+            self.threads
         }
     }
 
+    /// Target block size for `input` bytes of file data. Each block is
+    /// compressed by one thread, so smaller inputs get smaller blocks (down to
+    /// 4 MiB) to keep every thread busy; from about 16 MiB per thread on,
+    /// blocks are 16 MiB, where zstd gains next to nothing from larger ones.
+    fn block_target(&self, input: u64) -> usize {
+        if self.block_size > 0 {
+            return self.block_size.clamp(1 << 20, 128 << 20);
+        }
+        let per_thread = input / self.threads_wanted() as u64;
+        usize::try_from(per_thread).unwrap_or(usize::MAX).clamp(4 << 20, 16 << 20)
+    }
+
     fn workers(&self, block: usize) -> usize {
-        let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-        let want = if self.threads == 0 { cpus } else { self.threads };
-        let per_worker = 3 * block + if self.codec.mode == Mode::Smallest { 160 << 20 } else { 64 << 20 };
-        want.min((self.memory_limit / per_worker).max(1)).max(1)
+        let per_worker = 3 * block + (64 << 20);
+        self.threads_wanted().min((self.memory_limit / per_worker).max(1)).max(1)
     }
 }
 
@@ -216,12 +222,13 @@ impl Engine {
         keys: Arc<Keys>,
         archive_id: [u8; 16],
         opts: &WriteOptions,
+        input_bytes: u64,
         next_seq: u64,
         generation: u64,
         dedup: HashMap<ChunkId, ChunkRef>,
         prev: HashMap<Vec<u8>, Entry>,
     ) -> Self {
-        let block_target = opts.block_target();
+        let block_target = opts.block_target(input_bytes);
         let nworkers = opts.workers(block_target);
         let (job_tx, job_rx) = sync_channel::<Job>(nworkers);
         let (wr_tx, wr_rx) = sync_channel::<WriteMsg>(nworkers);
@@ -235,9 +242,8 @@ impl Engine {
             let tx = wr_tx.clone();
             let keys = Arc::clone(&keys);
             let failed = Arc::clone(&failed);
-            let settings = opts.codec;
             workers.push(std::thread::spawn(move || {
-                let r = worker(rx, tx, keys, archive_id, settings);
+                let r = worker(rx, tx, keys, archive_id);
                 if r.is_err() {
                     failed.store(true, Ordering::SeqCst);
                 }
@@ -657,7 +663,6 @@ fn worker(
     tx: SyncSender<WriteMsg>,
     keys: Arc<Keys>,
     archive_id: [u8; 16],
-    settings: CodecSettings,
 ) -> Result<()> {
     loop {
         let job = {
@@ -668,7 +673,7 @@ fn worker(
         let msg = match job {
             Job::Data { seq, class, raw, chunks } => {
                 let lens: Vec<u32> = chunks.iter().map(|c| c.1).collect();
-                let enc = encode_block(&raw, &lens, class, settings)?;
+                let enc = encode_block(&raw, &lens, class)?;
                 let raw_len = raw.len() as u64;
                 drop(raw);
                 let body = DataBody { codec: enc.codec, filter: enc.filter, raw_len, chunks, data: enc.data }.encode();
@@ -742,11 +747,6 @@ fn validate(opts: &WriteOptions) -> Result<()> {
     if opts.recovery_ppm > 500_000 {
         return Err(Error::InvalidArgument("recovery data cannot exceed 50%".into()));
     }
-    if let Some(l) = opts.codec.zstd_level {
-        if !(1..=22).contains(&l) {
-            return Err(Error::InvalidArgument("zstd level must be 1..=22".into()));
-        }
-    }
     if !opts.passwords.is_empty() {
         opts.kdf.validate()?;
     }
@@ -756,11 +756,14 @@ fn validate(opts: &WriteOptions) -> Result<()> {
     Ok(())
 }
 
+fn file_bytes(items: &[ScanItem]) -> u64 {
+    items.iter().filter(|i| i.entry.kind() == Kind::File).map(|i| i.entry.size).sum()
+}
+
 fn set_totals(progress: &Option<Arc<Progress>>, items: &[ScanItem]) {
     if let Some(p) = progress {
         p.total_files.store(items.len() as u64, Ordering::Relaxed);
-        let bytes = items.iter().filter(|i| i.entry.kind() == Kind::File).map(|i| i.entry.size).sum();
-        p.total_bytes.store(bytes, Ordering::Relaxed);
+        p.total_bytes.store(file_bytes(items), Ordering::Relaxed);
     }
 }
 
@@ -813,6 +816,7 @@ pub fn create(
                 Arc::new(keys),
                 archive_id,
                 opts,
+                file_bytes(&items),
                 0,
                 1,
                 HashMap::new(),
@@ -844,6 +848,7 @@ pub fn create(
                 Arc::new(keys),
                 archive_id,
                 opts,
+                file_bytes(&items),
                 0,
                 1,
                 HashMap::new(),
@@ -929,6 +934,7 @@ pub fn append(
         Arc::new(keys),
         archive_id,
         opts,
+        file_bytes(&items),
         index.next_seq,
         generation,
         dedup,

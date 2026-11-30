@@ -48,6 +48,14 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup show active-toolchain || rustup toolchain install
       - run: scripts/source-bundle.sh
+      - name: The .zip holds the same files as the .tar.xz
+        run: |
+          mkdir /tmp/a /tmp/b
+          tar -xJf dist/lode-*-source.tar.xz -C /tmp/a
+          unzip -q dist/lode-*-source.zip -d /tmp/b
+          diff -r /tmp/a /tmp/b
+      - name: Release notes exist for this version
+        run: scripts/release-notes.sh > /dev/null
       - name: Build and test without network access to crates.io
         run: |
           mkdir /tmp/bundle /tmp/empty-cargo-home
@@ -73,12 +81,18 @@ jobs:
           cd target/x86_64-unknown-linux-musl/release
           tar czf lode-${GITHUB_REF_NAME}-x86_64-linux.tar.gz lode
           sha256sum lode-${GITHUB_REF_NAME}-x86_64-linux.tar.gz > lode-${GITHUB_REF_NAME}-x86_64-linux.tar.gz.sha256
-      - name: Offline source bundle
+      - name: Source (.zip and .tar.xz, with the vendored crates)
         run: scripts/source-bundle.sh
+      - name: Release notes from CHANGELOG.md
+        run: scripts/release-notes.sh "${GITHUB_REF_NAME}" > dist/RELEASE-NOTES.md
       - uses: softprops/action-gh-release@v2
         with:
+          name: Lode ${{ github.ref_name }}
+          body_path: dist/RELEASE-NOTES.md
           files: |
             target/x86_64-unknown-linux-musl/release/lode-*.tar.gz
             target/x86_64-unknown-linux-musl/release/lode-*.sha256
+            dist/lode-*-source.zip
+            dist/lode-*-source.zip.sha256
             dist/lode-*-source.tar.xz
             dist/lode-*-source.tar.xz.sha256

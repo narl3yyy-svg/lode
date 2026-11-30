@@ -17,7 +17,6 @@ use std::sync::Arc;
 use lode::zeroize::Zeroizing;
 
 use lode::catalog::{Entry, Kind};
-use lode::codec::{CodecSettings, Mode};
 use lode::crypto::{Credential, KdfParams, PublicKey, SecretKey};
 use lode::extract::{ExtractOptions, Overwrite};
 use lode::reader::Archive;
@@ -33,7 +32,7 @@ const LONG_ABOUT: &str = "Lode creates archives that deduplicate data, pick the 
 each kind of content, encrypt everything (file names included), and carry Reed-Solomon \
 recovery data so damaged archives can be repaired.";
 const EXAMPLES: &str = "Examples:\n  lode c photos.lode ~/Pictures\n  lode x photos.lode -C restore/\n  \
-lode c -e --smallest secret.lode notes/\n  lode a --snapshot backup.lode ~/   (incremental backup)\n  \
+lode c -e secret.lode notes/      (encrypted)\n  lode a --snapshot backup.lode ~/   (incremental backup)\n  \
 lode t backup.lode                (verify everything)";
 
 enum Cmd {
@@ -52,13 +51,6 @@ enum Cmd {
     Keygen(KeygenArgs),
 }
 
-#[derive(Copy, Clone)]
-enum ModeArg {
-    Fast,
-    Balanced,
-    Smallest,
-}
-
 #[derive(Clone)]
 struct KeyArgs {
     password_file: Option<PathBuf>,
@@ -67,10 +59,6 @@ struct KeyArgs {
 
 #[derive(Clone)]
 struct WriteArgs {
-    mode: ModeArg,
-    fast: bool,
-    smallest: bool,
-    level: Option<i32>,
     recovery: f64,
     exclude: Vec<String>,
     one_file_system: bool,
@@ -192,10 +180,6 @@ fn key_options() -> Vec<args::Opt> {
 
 fn write_options_spec() -> Vec<args::Opt> {
     vec![
-        opt(Some('m'), "mode", "MODE", "Compression mode: fast, balanced (default) or smallest"),
-        flag(None, "fast", "Shortcut for --mode fast"),
-        flag(None, "smallest", "Shortcut for --mode smallest (slow; context mixing on text)"),
-        opt(None, "level", "LEVEL", "Explicit zstd level 1-22 (overrides the mode's level)"),
         opt(Some('r'), "recovery", "PCT", "Recovery data in percent of the archive size, 0 disables (default 3)"),
         opt(Some('x'), "exclude", "GLOB", "Exclude files matching GLOB (repeatable; `*.o`, `target/`, `src/**/gen`)"),
         flag(None, "one-file-system", "Stay on the file system of each input"),
@@ -203,7 +187,7 @@ fn write_options_spec() -> Vec<args::Opt> {
         opt(Some('T'), "threads", "N", "Worker threads (default: all CPUs)"),
         opt(None, "memory", "SIZE", "Memory budget for compression, e.g. 2G (default 2G)"),
         opt(None, "chunk-size", "SIZE", "Average chunk size for deduplication (power of two), e.g. 256K (default)"),
-        opt(None, "block-size", "SIZE", "Solid block size, e.g. 16M (default depends on mode)"),
+        opt(None, "block-size", "SIZE", "Solid block size, e.g. 32M (default 16M)"),
         opt(None, "label", "TEXT", "A free-form label stored with this generation"),
     ]
 }
@@ -436,24 +420,7 @@ fn key_args(m: &Matches) -> KeyArgs {
 }
 
 fn write_args(m: &Matches) -> Result<WriteArgs> {
-    conflict(m, "fast", "mode")?;
-    conflict(m, "fast", "smallest")?;
-    conflict(m, "smallest", "mode")?;
-    let mode = match m.value("mode").unwrap_or("balanced") {
-        "fast" => ModeArg::Fast,
-        "balanced" => ModeArg::Balanced,
-        "smallest" => ModeArg::Smallest,
-        v => bail!("invalid mode '{v}' (fast, balanced or smallest)"),
-    };
-    let level = optional::<i32>(m, "level")?;
-    if level.is_some_and(|l| !(1..=22).contains(&l)) {
-        bail!("--level must be between 1 and 22");
-    }
     Ok(WriteArgs {
-        mode,
-        fast: m.flag("fast"),
-        smallest: m.flag("smallest"),
-        level,
         recovery: number(m, "recovery", 3.0)?,
         exclude: m.values("exclude").to_vec(),
         one_file_system: m.flag("one-file-system"),
@@ -475,8 +442,23 @@ fn parse_cli() -> Result<Option<(bool, Cmd)>> {
     while let Some(first) = rest.first() {
         match first.as_str() {
             "-q" | "--quiet" => quiet = true,
-            "-h" | "--help" | "help" => {
+            "-h" | "--help" => {
                 print!("{}", top_help());
+                return Ok(None);
+            }
+            "help" => {
+                // `lode help` or `lode help COMMAND`.
+                match rest.get(1) {
+                    None => print!("{}", top_help()),
+                    Some(name) => {
+                        let cmds = commands();
+                        let Some(spec) = cmds.iter().find(|c| c.name == name || c.aliases.contains(&name.as_str()))
+                        else {
+                            bail!("unknown command '{name}' (see lode --help)");
+                        };
+                        print!("{}", spec.help());
+                    }
+                }
                 return Ok(None);
             }
             "-V" | "--version" => {
@@ -708,24 +690,12 @@ fn open(archive: &Path, keys: &KeyArgs) -> Result<Archive> {
 }
 
 fn write_options(w: &WriteArgs, quiet: bool, cancel: Arc<AtomicBool>) -> Result<(WriteOptions, Arc<Progress>)> {
-    let mode = if w.fast {
-        Mode::Fast
-    } else if w.smallest {
-        Mode::Smallest
-    } else {
-        match w.mode {
-            ModeArg::Fast => Mode::Fast,
-            ModeArg::Balanced => Mode::Balanced,
-            ModeArg::Smallest => Mode::Smallest,
-        }
-    };
     if !(0.0..=50.0).contains(&w.recovery) {
         bail!("--recovery must be between 0 and 50 percent");
     }
     let progress = Arc::new(Progress::default());
     let _ = quiet;
     let opts = WriteOptions {
-        codec: CodecSettings { mode, zstd_level: w.level },
         threads: w.threads,
         memory_limit: usize::try_from(w.memory).unwrap_or(usize::MAX),
         chunk: lode::chunker::ChunkParams::with_avg(w.chunk_size as usize)?,

@@ -1,9 +1,10 @@
 //! LCM — the Lode Context Mixing compressor.
 //!
-//! Used by `--smallest` for text-like data where it beats LZ compressors by a
-//! wide margin. It is symmetric: decompression costs the same as compression
-//! (roughly 1–3 MB/s per core), which is why it is never chosen by the default
-//! modes.
+//! Lode 0.1–0.5 used it in their "smallest" mode for text-like data, where it
+//! beats LZ compressors by a wide margin. It is symmetric: decompression costs
+//! the same as compression (roughly 1–3 MB/s per core). Lode no longer writes
+//! LCM blocks, but every release reads them; the compressor is kept so the
+//! decoder stays tested against it.
 //!
 //! # How it works
 //!

@@ -2,9 +2,13 @@
 //!
 //! Every data block is compressed independently with one *codec* after an
 //! optional reversible *filter*. Which pair is used is decided per block from
-//! the block's data class (see [`crate::classify`]), the user's [`Mode`], and
-//! **trial compression** on samples of the block, so data is always routed to
-//! whatever works best for it rather than one algorithm for everything.
+//! the block's data class (see [`crate::classify`]) and **trial compression**
+//! on samples of the block, so data is always routed to whatever works best
+//! for it rather than one algorithm for everything.
+//!
+//! Lode writes one compression setting: strong zstd ([`ZSTD_LEVEL`]) after
+//! the best filter. Readers decode every codec of format v1, including LCM
+//! context mixing, which earlier releases wrote in their "smallest" mode.
 
 pub mod cm;
 pub mod filter;
@@ -16,36 +20,8 @@ pub use filter::Filter;
 /// Largest uncompressed block a reader accepts (DoS guard).
 pub const MAX_BLOCK_RAW: usize = 256 * 1024 * 1024;
 
-/// User-selected speed/size trade-off.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Mode {
-    /// zstd at a low level: near disk speed.
-    Fast,
-    /// Strong zstd with long-distance matching. The default.
-    #[default]
-    Balanced,
-    /// Highest ratio: strongest zstd, and context mixing where it wins.
-    /// Decompression of context-mixed blocks is slow.
-    Smallest,
-}
-
-impl Mode {
-    fn zstd_level(self) -> i32 {
-        match self {
-            Mode::Fast => 3,
-            Mode::Balanced => 12,
-            Mode::Smallest => 19,
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Mode::Fast => "fast",
-            Mode::Balanced => "balanced",
-            Mode::Smallest => "smallest",
-        }
-    }
-}
+/// The zstd level of every compressed block Lode writes.
+pub const ZSTD_LEVEL: i32 = 12;
 
 /// Codec as stored in a data block body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,14 +56,6 @@ impl Codec {
             Codec::Lcm { .. } => "lcm".into(),
         }
     }
-}
-
-/// Settings that influence codec choice.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct CodecSettings {
-    pub mode: Mode,
-    /// Explicit zstd level (1..=22) overriding the mode's default.
-    pub zstd_level: Option<i32>,
 }
 
 /// Result of encoding one block.
@@ -157,14 +125,12 @@ fn zsize(level: i32) -> impl Fn(&[u8]) -> usize {
 }
 
 /// Pick a filter for the block by trial (cheap zstd level on samples).
-fn choose_filter(parts: &[&[u8]], class: Class, mode: Mode) -> Filter {
+fn choose_filter(parts: &[&[u8]], class: Class) -> Filter {
     let mut candidates = vec![Filter::None];
     match class {
         Class::ExecX86 => candidates.push(Filter::X86),
         Class::ExecArm64 => candidates.push(Filter::Arm64),
-        Class::Binary if mode != Mode::Fast => {
-            candidates.extend([Filter::Delta(1), Filter::Delta(2), Filter::Delta(4)])
-        }
+        Class::Binary => candidates.extend([Filter::Delta(1), Filter::Delta(2), Filter::Delta(4)]),
         _ => {}
     }
     if candidates.len() == 1 {
@@ -184,13 +150,12 @@ fn choose_filter(parts: &[&[u8]], class: Class, mode: Mode) -> Filter {
 }
 
 /// Encode a block. `lens` are the chunk lengths making up `raw`.
-pub fn encode_block(raw: &[u8], lens: &[u32], class: Class, cfg: CodecSettings) -> Result<Encoded> {
+pub fn encode_block(raw: &[u8], lens: &[u32], class: Class) -> Result<Encoded> {
     debug_assert_eq!(lens.iter().map(|&l| l as usize).sum::<usize>(), raw.len());
     if raw.is_empty() {
         return Ok(Encoded { codec: Codec::Store, filter: Filter::None, data: Vec::new() });
     }
-    let mode = cfg.mode;
-    let level = cfg.zstd_level.unwrap_or(mode.zstd_level()).clamp(1, 22);
+    let level = ZSTD_LEVEL;
     let parts = sample(raw);
     let sample_len: usize = parts.iter().map(|p| p.len()).sum();
 
@@ -211,29 +176,13 @@ pub fn encode_block(raw: &[u8], lens: &[u32], class: Class, cfg: CodecSettings) 
         return Ok(Encoded { codec: Codec::Store, filter: Filter::None, data: raw.to_vec() });
     }
 
-    let filter = choose_filter(&parts, class, mode);
+    let filter = choose_filter(&parts, class);
     let filtered = apply_filter(raw, lens, filter);
-    let mut codec = Codec::Zstd { level };
-    // Smallest mode: an exact trial, not an estimate. Context mixing needs
-    // more data than a sample to warm up, so the whole block is compressed
-    // both ways (concurrently) and the smaller result wins.
-    let (mut data, lcm) = if mode == Mode::Smallest && class != Class::Compressed {
-        let table_bits = cm::table_bits_for(raw.len());
-        let (z, c) = crate::par::join(|| zstd_compress(&filtered, level), || cm::compress(&filtered, table_bits));
-        (z?, Some((table_bits, c)))
-    } else {
-        (zstd_compress(&filtered, level)?, None)
-    };
-    if let Some((table_bits, c)) = lcm {
-        if c.len() < data.len() {
-            codec = Codec::Lcm { table_bits };
-            data = c;
-        }
-    }
+    let data = zstd_compress(&filtered, level)?;
     if data.len() >= raw.len() {
         return Ok(Encoded { codec: Codec::Store, filter: Filter::None, data: raw.to_vec() });
     }
-    Ok(Encoded { codec, filter, data })
+    Ok(Encoded { codec: Codec::Zstd { level }, filter, data })
 }
 
 /// Decode a block back to its raw (unfiltered) bytes.
@@ -290,36 +239,39 @@ mod tests {
             .collect()
     }
 
-    fn check(raw: &[u8], lens: &[u32], class: Class, mode: Mode) -> Encoded {
-        let e = encode_block(raw, lens, class, CodecSettings { mode, zstd_level: None }).unwrap();
+    fn check(raw: &[u8], lens: &[u32], class: Class) -> Encoded {
+        let e = encode_block(raw, lens, class).unwrap();
         let d = decode_block(e.codec, e.filter, &e.data, raw.len(), lens).unwrap();
         assert_eq!(d, raw);
         e
     }
 
     #[test]
-    fn all_modes_roundtrip() {
+    fn every_class_roundtrips() {
         let t = text(600_000);
         let lens = [100_000u32, 200_000, 300_000];
-        for mode in [Mode::Fast, Mode::Balanced, Mode::Smallest] {
-            for class in [Class::Text, Class::Binary, Class::ExecX86, Class::ExecArm64] {
-                let e = check(&t, &lens, class, mode);
-                assert!(e.data.len() < t.len() / 4);
-            }
+        for class in [Class::Text, Class::Binary, Class::ExecX86, Class::ExecArm64] {
+            let e = check(&t, &lens, class);
+            assert_eq!(e.codec, Codec::Zstd { level: ZSTD_LEVEL });
+            assert!(e.data.len() < t.len() / 4);
         }
     }
 
     #[test]
-    fn smallest_uses_cm_for_text() {
-        let t = text(400_000);
-        let e = check(&t, &[400_000], Class::Text, Mode::Smallest);
-        assert!(matches!(e.codec, Codec::Lcm { .. }), "{:?}", e.codec);
+    fn lcm_blocks_still_decode() {
+        let t = text(200_000);
+        let tb = cm::table_bits_for(t.len());
+        let c = cm::compress(&t, tb);
+        assert_eq!(
+            decode_block(Codec::Lcm { table_bits: tb }, Filter::None, &c, t.len(), &[t.len() as u32]).unwrap(),
+            t
+        );
     }
 
     #[test]
     fn noise_is_stored() {
         let n = noise(300_000);
-        let e = check(&n, &[300_000], Class::Binary, Mode::Balanced);
+        let e = check(&n, &[300_000], Class::Binary);
         assert_eq!(e.codec, Codec::Store);
     }
 

@@ -24,7 +24,6 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use lode::codec::{CodecSettings, Mode};
 use lode::crypto::{Credential, KdfParams, PublicKey, SecretKey};
 use lode::extract::{extract, ExtractOptions};
 use lode::reader::Archive;
@@ -351,8 +350,8 @@ const FIXTURES: &[Fixture] = &[
     Fixture { name: "ssh", creds: ssh_creds },
 ];
 
-fn options(mode: Mode, recovery_ppm: u32) -> WriteOptions {
-    WriteOptions { codec: CodecSettings { mode, zstd_level: None }, recovery_ppm, ..Default::default() }
+fn options(recovery_ppm: u32) -> WriteOptions {
+    WriteOptions { recovery_ppm, ..Default::default() }
 }
 
 fn write_manifests(name: &str, creds: &[Credential]) {
@@ -399,26 +398,16 @@ fn generate() {
     }
 
     if new("balanced") {
-        mk("balanced", std::slice::from_ref(&full), &options(Mode::Balanced, 30_000));
+        mk("balanced", std::slice::from_ref(&full), &options(30_000));
         write_manifests("balanced", &[]);
     }
-    if new("fast") {
-        mk("fast", std::slice::from_ref(&full), &options(Mode::Fast, 50_000));
-        write_manifests("fast", &[]);
-    }
-    if new("smallest") {
-        let t = src.path().join("text");
-        fs::create_dir_all(&t).unwrap();
-        fs::write(t.join("story.txt"), text(150_000, 21)).unwrap();
-        fs::write(t.join("tool-x86"), x86_elf(6_000)).unwrap();
-        mk("smallest", &[t], &options(Mode::Smallest, 30_000));
-        write_manifests("smallest", &[]);
-    }
+    // "fast" and "smallest" were written by 0.4.1's fast and smallest modes,
+    // which later releases no longer offer; they cannot be made again.
     if new("long") {
         let t = src.path().join("long");
         fs::create_dir_all(&t).unwrap();
         fs::write(t.join("repeats.txt"), long_repeats()).unwrap();
-        mk("long", &[t], &options(Mode::Balanced, 10_000));
+        mk("long", &[t], &options(10_000));
         write_manifests("long", &[]);
     }
     if new("generations") {
@@ -426,7 +415,7 @@ fn generate() {
         fs::create_dir_all(&w).unwrap();
         fs::write(w.join("a.txt"), text(60_000, 31)).unwrap();
         fs::write(w.join("b.txt"), text(30_000, 32)).unwrap();
-        let mut o = options(Mode::Balanced, 30_000);
+        let mut o = options(30_000);
         o.label = "first".into();
         mk("generations", std::slice::from_ref(&w), &o);
         let mut a = text(60_000, 31);
@@ -440,24 +429,24 @@ fn generate() {
     }
     if new("stream") {
         let sink: Box<dyn Write + Send> = Box::new(fs::File::create(out("stream")).unwrap());
-        create(Output::Writer, Some(sink), std::slice::from_ref(&small), &options(Mode::Balanced, 0)).unwrap();
+        create(Output::Writer, Some(sink), std::slice::from_ref(&small), &options(0)).unwrap();
         write_manifests("stream", &[]);
     }
     if new("password") {
         // Default Argon2id cost (256 MiB, 3 passes, 4 lanes).
-        let mut o = options(Mode::Balanced, 30_000);
+        let mut o = options(30_000);
         o.passwords.push(Zeroizing::new(PASSWORD.to_vec()));
         mk("password", std::slice::from_ref(&small), &o);
         write_manifests("password", &[pw()]);
     }
     if new("lodekey") {
-        let mut o = options(Mode::Balanced, 30_000);
+        let mut o = options(30_000);
         o.recipients.push(PublicKey::parse(&read_fixture("keys/lode.pub")).unwrap());
         mk("lodekey", std::slice::from_ref(&small), &o);
         write_manifests("lodekey", &lodekey_creds().remove(0));
     }
     if new("ssh") {
-        let mut o = options(Mode::Balanced, 30_000);
+        let mut o = options(30_000);
         o.kdf = fast_kdf;
         o.passwords.push(Zeroizing::new(PASSWORD.to_vec()));
         o.recipients.push(PublicKey::parse(&read_fixture("keys/ssh_plain.pub")).unwrap());

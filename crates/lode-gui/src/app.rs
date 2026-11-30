@@ -482,11 +482,7 @@ impl LodeApp {
         output: PathBuf,
         pw: Option<Zeroizing<Vec<u8>>>,
     ) {
-        let mut opts = lode::writer::WriteOptions {
-            codec: Config::codec(),
-            recovery_ppm: self.cfg.recovery_ppm(),
-            ..Default::default()
-        };
+        let mut opts = lode::writer::WriteOptions { recovery_ppm: self.cfg.recovery_ppm(), ..Default::default() };
         if let Some(pw) = pw {
             opts.passwords.push(pw);
         }
@@ -540,7 +536,6 @@ impl LodeApp {
             return;
         }
         let mut opts = lode::writer::WriteOptions {
-            codec: Config::codec(),
             recovery_ppm: (self.recovery.clamp(0.0, 50.0) * 10_000.0).round() as u32,
             ..Default::default()
         };
@@ -787,6 +782,9 @@ impl LodeApp {
                     input.zeroize();
                     input.clear();
                     *focus = true;
+                } else {
+                    // No prompt to show it in (should not happen): never fail silently.
+                    self.fail("The password or key does not open this archive.".into());
                 }
                 return;
             }

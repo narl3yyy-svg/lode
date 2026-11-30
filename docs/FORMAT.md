@@ -305,6 +305,9 @@ previous version remains readable.
 
 ## Appendix A. LCM, the context-mixing codec (codec 2)
 
+Lode 0.1–0.5 wrote LCM blocks in their "smallest" mode; Lode 0.6 and later
+only write `store` and `zstd` blocks. Readers must still decode codec 2.
+
 LCM codes a block bit by bit, most significant bit of each byte first, with
 a binary arithmetic coder driven by a model that predicts each bit. Encoder
 and decoder run the same model, so this appendix specifies the model, the

@@ -7,7 +7,6 @@ use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use lode::codec::{CodecSettings, Mode};
 use lode::crypto::{Credential, KdfParams, SecretKey};
 use lode::extract::{extract, ExtractOptions, Overwrite};
 use lode::reader::Archive;
@@ -178,9 +177,8 @@ fn fast_kdf() -> KdfParams {
     KdfParams { m_kib: 256, t: 1, p: 1 }
 }
 
-fn opts(mode: Mode) -> WriteOptions {
+fn opts() -> WriteOptions {
     WriteOptions {
-        codec: CodecSettings { mode, zstd_level: None },
         chunk: lode::chunker::ChunkParams::with_avg(64 * 1024).unwrap(),
         block_size: 1 << 20,
         kdf: fast_kdf(),
@@ -213,65 +211,43 @@ fn env() -> Env {
 }
 
 #[test]
-fn roundtrip_all_modes_preserves_everything() {
+fn roundtrip_preserves_everything() {
     let e = env();
-    for mode in [Mode::Fast, Mode::Balanced, Mode::Smallest] {
-        let arc = e.root.join(format!("t-{}.lode", mode.name()));
-        let s = make(&arc, std::slice::from_ref(&e.src), &opts(mode));
-        assert!(s.dedup_bytes >= 300_000, "duplicate file must deduplicate: {s:?}");
-        let out = e.root.join(format!("out-{}", mode.name()));
-        extract_all(&arc, &[], &out);
-        assert_same_tree(&e.src, &out.join("tree"));
+    let arc = e.root.join("t.lode");
+    let s = make(&arc, std::slice::from_ref(&e.src), &opts());
+    assert!(s.dedup_bytes >= 300_000, "duplicate file must deduplicate: {s:?}");
+    let out = e.root.join("out");
+    extract_all(&arc, &[], &out);
+    assert_same_tree(&e.src, &out.join("tree"));
 
-        // Hard link preserved as a link.
-        let a = fs::metadata(out.join("tree/docs/readme.txt")).unwrap();
-        let b = fs::metadata(out.join("tree/hardlink.txt")).unwrap();
-        assert_eq!(a.ino(), b.ino());
-        // Sparse file stayed sparse.
-        let sp = fs::metadata(out.join("tree/sparse.img")).unwrap();
-        assert_eq!(sp.len(), 32 << 20);
-        assert!(sp.blocks() * 512 < 4 << 20, "sparse file was expanded: {} blocks", sp.blocks());
+    // Hard link preserved as a link.
+    let a = fs::metadata(out.join("tree/docs/readme.txt")).unwrap();
+    let b = fs::metadata(out.join("tree/hardlink.txt")).unwrap();
+    assert_eq!(a.ino(), b.ino());
+    // Sparse file stayed sparse.
+    let sp = fs::metadata(out.join("tree/sparse.img")).unwrap();
+    assert_eq!(sp.len(), 32 << 20);
+    assert!(sp.blocks() * 512 < 4 << 20, "sparse file was expanded: {} blocks", sp.blocks());
 
-        let archive = Archive::open(&arc, &[]).unwrap();
-        let rep = lode::verify::verify(&archive, None).unwrap();
-        assert!(rep.ok(), "{:?}", rep.problems);
-        let phys = lode::recovery::check(&fs::File::open(&arc).unwrap(), false).unwrap();
-        assert!(phys.has_recovery && phys.clean());
-    }
-}
-
-#[test]
-fn smallest_mode_beats_balanced_on_text() {
-    let e = env();
-    let a = e.root.join("b.lode");
-    let b = e.root.join("s.lode");
-    let input = vec![e.src.join("docs")];
-    let mut o = opts(Mode::Balanced);
-    o.recovery_ppm = 0;
-    make(&a, &input, &o);
-    o.codec.mode = Mode::Smallest;
-    make(&b, &input, &o);
-    let (la, lb) = (fs::metadata(&a).unwrap().len(), fs::metadata(&b).unwrap().len());
-    assert!(lb < la, "smallest {lb} should beat balanced {la}");
+    let archive = Archive::open(&arc, &[]).unwrap();
+    let rep = lode::verify::verify(&archive, None).unwrap();
+    assert!(rep.ok(), "{:?}", rep.problems);
+    let phys = lode::recovery::check(&fs::File::open(&arc).unwrap(), false).unwrap();
+    assert!(phys.has_recovery && phys.clean());
 }
 
 #[test]
 fn refuses_to_overwrite_and_leaves_no_partial_file() {
     let e = env();
     let arc = e.root.join("x.lode");
-    make(&arc, std::slice::from_ref(&e.src), &opts(Mode::Fast));
-    let r = create(
-        Output::Path { path: arc.clone(), overwrite: false },
-        None,
-        std::slice::from_ref(&e.src),
-        &opts(Mode::Fast),
-    );
+    make(&arc, std::slice::from_ref(&e.src), &opts());
+    let r = create(Output::Path { path: arc.clone(), overwrite: false }, None, std::slice::from_ref(&e.src), &opts());
     assert!(matches!(r, Err(lode::Error::AlreadyExists(_))));
     let r = create(
         Output::Path { path: e.root.join("y.lode"), overwrite: false },
         None,
         &[e.root.join("does-not-exist")],
-        &opts(Mode::Fast),
+        &opts(),
     );
     assert!(r.is_err());
     let leftovers: Vec<_> = fs::read_dir(&e.root)
@@ -286,7 +262,7 @@ fn refuses_to_overwrite_and_leaves_no_partial_file() {
 fn password_encryption() {
     let e = env();
     let arc = e.root.join("enc.lode");
-    let mut o = opts(Mode::Balanced);
+    let mut o = opts();
     o.passwords.push(Zeroizing::new(b"correct horse".to_vec()));
     make(&arc, std::slice::from_ref(&e.src), &o);
 
@@ -309,7 +285,7 @@ fn public_key_encryption() {
     let e = env();
     let sk = SecretKey::generate().unwrap();
     let arc = e.root.join("pk.lode");
-    let mut o = opts(Mode::Fast);
+    let mut o = opts();
     o.recipients.push(sk.public());
     make(&arc, std::slice::from_ref(&e.src), &o);
     let other = SecretKey::generate().unwrap();
@@ -338,7 +314,7 @@ fn ssh_key_or_password() {
     let public = fs::read_to_string(keys.join("id_ed25519.pub")).unwrap();
     let private = fs::read_to_string(keys.join("id_ed25519")).unwrap();
     let arc = e.root.join("ssh.lode");
-    let mut o = opts(Mode::Fast);
+    let mut o = opts();
     o.recipients.push(lode::crypto::PublicKey::parse(&public).unwrap());
     o.passwords.push(Zeroizing::new(b"pw".to_vec()));
     let mut summary = make(&arc, std::slice::from_ref(&e.src), &o);
@@ -389,7 +365,7 @@ fn tampering_is_detected_without_recovery() {
     let e = env();
     for encrypted in [false, true] {
         let arc = e.root.join(format!("tamper-{encrypted}.lode"));
-        let mut o = opts(Mode::Fast);
+        let mut o = opts();
         o.recovery_ppm = 0;
         let creds: Vec<Credential> = if encrypted {
             o.passwords.push(Zeroizing::new(b"pw".to_vec()));
@@ -414,7 +390,7 @@ fn tampering_is_detected_without_recovery() {
 fn reed_solomon_repairs_scattered_and_burst_damage() {
     let e = env();
     let arc = e.root.join("rs.lode");
-    let mut o = opts(Mode::Balanced);
+    let mut o = opts();
     o.recovery_ppm = 60_000; // 6 %
     o.passwords.push(Zeroizing::new(b"pw".to_vec()));
     let creds = vec![Credential::Password(Zeroizing::new(b"pw".to_vec()))];
@@ -454,7 +430,7 @@ fn reed_solomon_repairs_scattered_and_burst_damage() {
 fn damaged_trailer_is_repaired() {
     let e = env();
     let arc = e.root.join("tr.lode");
-    make(&arc, std::slice::from_ref(&e.src), &opts(Mode::Fast));
+    make(&arc, std::slice::from_ref(&e.src), &opts());
     let len = fs::metadata(&arc).unwrap().len();
     flip(&arc, len - 100, 50, 1);
     // Still opens (falls back to the inner trailer)...
@@ -470,9 +446,12 @@ fn damaged_trailer_is_repaired() {
 fn salvage_after_truncation_and_lost_index() {
     let e = env();
     let arc = e.root.join("sal.lode");
-    let mut o = opts(Mode::Fast);
+    let mut o = opts();
     o.recovery_ppm = 0;
     o.block_size = 1 << 20;
+    // One worker writes blocks in a fixed order, so what survives the cut
+    // below does not depend on which thread finished first.
+    o.threads = 1;
     make(&arc, std::slice::from_ref(&e.src), &o);
 
     // 1. Destroy the index: normal open fails, salvage recovers everything.
@@ -528,7 +507,7 @@ fn append_snapshot_and_generations() {
     fs::create_dir_all(&work).unwrap();
     fs::write(work.join("a.txt"), text(200_000, 10)).unwrap();
     fs::write(work.join("b.txt"), text(200_000, 11)).unwrap();
-    let o = opts(Mode::Balanced);
+    let o = opts();
     make(&arc, std::slice::from_ref(&work), &o);
     let size1 = fs::metadata(&arc).unwrap().len();
 
@@ -586,7 +565,7 @@ fn append_snapshot_and_generations() {
 fn interrupted_append_leaves_previous_version_readable() {
     let e = env();
     let arc = e.root.join("crash.lode");
-    let mut o = opts(Mode::Fast);
+    let mut o = opts();
     o.recovery_ppm = 0;
     make(&arc, std::slice::from_ref(&e.src), &o);
     // Simulate a crash in the middle of an append: half-written records.
@@ -608,7 +587,7 @@ fn extraction_never_follows_symlinks_out_of_destination() {
     let work = e.root.join("w");
     fs::create_dir_all(work.join("a/evil")).unwrap();
     fs::write(work.join("a/evil/pwned"), b"gotcha").unwrap();
-    make(&arc, std::slice::from_ref(&work), &opts(Mode::Fast));
+    make(&arc, std::slice::from_ref(&work), &opts());
 
     // The destination already contains a symlink where a directory goes.
     let outside = e.root.join("outside");
@@ -628,7 +607,7 @@ fn extraction_never_follows_symlinks_out_of_destination() {
 fn existing_files_policy() {
     let e = env();
     let arc = e.root.join("p.lode");
-    make(&arc, std::slice::from_ref(&e.src), &opts(Mode::Fast));
+    make(&arc, std::slice::from_ref(&e.src), &opts());
     let out = e.root.join("out");
     extract_all(&arc, &[], &out);
     fs::write(out.join("tree/noise.bin"), b"local change").unwrap();
@@ -647,7 +626,7 @@ fn existing_files_policy() {
 #[test]
 fn streaming_output() {
     let e = env();
-    let mut o = opts(Mode::Fast);
+    let mut o = opts();
     o.recovery_ppm = 0;
     let path = e.root.join("stream.lode");
     let f = fs::File::create(&path).unwrap();
@@ -669,7 +648,7 @@ fn streaming_output() {
 fn exclusions() {
     let e = env();
     let arc = e.root.join("ex.lode");
-    let mut o = opts(Mode::Fast);
+    let mut o = opts();
     o.scan.excludes = vec![lode::scan::Glob::new("*.bin"), lode::scan::Glob::new("tree/docs/deep")];
     make(&arc, std::slice::from_ref(&e.src), &o);
     let a = Archive::open(&arc, &[]).unwrap();
@@ -688,7 +667,7 @@ fn many_small_files_and_large_file_span_blocks() {
     }
     fs::write(src.join("big.dat"), random_bytes(6 << 20, 77)).unwrap();
     let arc = dir.path().join("m.lode");
-    let mut o = opts(Mode::Balanced);
+    let mut o = opts();
     o.threads = 4;
     make(&arc, std::slice::from_ref(&src), &o);
     let a = Archive::open(&arc, &[]).unwrap();
@@ -708,7 +687,7 @@ fn random_corruption_never_panics() {
     symlink("d/a.txt", src.join("l")).unwrap();
     for (n, encrypted) in [(0u64, false), (1, true)] {
         let arc = dir.path().join(format!("f{n}.lode"));
-        let mut o = opts(Mode::Smallest);
+        let mut o = opts();
         let creds: Vec<Credential> = if encrypted {
             o.passwords.push(Zeroizing::new(b"pw".to_vec()));
             vec![Credential::Password(Zeroizing::new(b"pw".to_vec()))]

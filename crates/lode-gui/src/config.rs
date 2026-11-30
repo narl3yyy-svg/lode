@@ -165,12 +165,6 @@ impl Config {
         self.save();
     }
 
-    /// Lode always uses Balanced compression in the desktop app: strong
-    /// compression at zstd speed, with fast extraction.
-    pub fn codec() -> lode::codec::CodecSettings {
-        lode::codec::CodecSettings { mode: lode::codec::Mode::Balanced, zstd_level: None }
-    }
-
     pub fn recovery_ppm(&self) -> u32 {
         (self.recovery_percent.clamp(0.0, 50.0) * 10_000.0).round() as u32
     }
