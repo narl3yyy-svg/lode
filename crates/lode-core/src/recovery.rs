@@ -27,6 +27,7 @@
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::bytes::{ByteReader, ByteWriter};
 use crate::error::{Error, Result};
@@ -270,6 +271,17 @@ fn read_batch(file: &File, l: &Layout, s0: u64, s1: u64) -> io::Result<Vec<Strip
 /// Append recovery data to an archive whose protected region ends with
 /// `trailer`. Returns the final trailer that was written.
 pub fn protect(file: &mut File, trailer: &Trailer, ppm: u32) -> Result<Trailer> {
+    protect_with_progress(file, trailer, ppm, None)
+}
+
+/// [`protect`], storing in `done` how many bytes of the protected region
+/// have been processed so far (of `trailer.protected_len`).
+pub fn protect_with_progress(
+    file: &mut File,
+    trailer: &Trailer,
+    ppm: u32,
+    done: Option<&AtomicU64>,
+) -> Result<Trailer> {
     let l = Layout::new(trailer.protected_len, ppm)?;
     file.set_len(l.protected_len)?;
     let mut data_hashes = vec![[0u8; ENTRY]; l.n as usize];
@@ -301,6 +313,11 @@ pub fn protect(file: &mut File, trailer: &Trailer, ppm: u32) -> Result<Trailer> 
                 parity_hashes[pos as usize] = shard_hash(sh);
                 file.write_all_at(sh, parity_off + pos * l.shard)?;
             }
+        }
+        if let Some(d) = done {
+            // Data shards are spread evenly over the stripes.
+            let bytes = (u128::from(l.protected_len) * u128::from(s1) / u128::from(l.s.max(1))) as u64;
+            d.store(bytes, Ordering::Relaxed);
         }
         s0 = s1;
     }

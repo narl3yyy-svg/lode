@@ -287,7 +287,12 @@ impl Ctx {
                         Err(err) => return Err(err),
                     }
                 }
-                Segment::Hole(_) => {}
+                Segment::Hole(len) => {
+                    // Nothing to write, but it counts towards the file's size.
+                    if let Some(p) = &self.opts.progress {
+                        p.bytes_written.fetch_add(*len, Ordering::Relaxed);
+                    }
+                }
             }
             off += s.len();
         }

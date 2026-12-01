@@ -18,7 +18,7 @@ use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -41,6 +41,12 @@ use crate::scan::{scan, ScanItem, ScanOptions};
 use crate::sys;
 
 /// Live counters for progress display. All fields are updated atomically.
+///
+/// The byte and file counters describe the main work ([`Stage::Files`]).
+/// Steps before or after it (unpacking another format, adding recovery
+/// data, saving, checking) set [`Progress::stage`] and count through
+/// `stage_done` of `stage_total` instead, so a display never sits at 100 %
+/// while work is still going on.
 #[derive(Debug, Default)]
 pub struct Progress {
     pub total_files: AtomicU64,
@@ -48,6 +54,59 @@ pub struct Progress {
     pub files_done: AtomicU64,
     pub bytes_read: AtomicU64,
     pub bytes_written: AtomicU64,
+    /// The current [`Stage`], as its `u8` value.
+    pub stage: AtomicU8,
+    pub stage_done: AtomicU64,
+    /// 0 when the length of the stage is not known.
+    pub stage_total: AtomicU64,
+}
+
+/// What a long operation is doing now; see [`Progress::stage`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Stage {
+    /// Reading, compressing or writing files: the byte counters.
+    Files = 0,
+    /// Decompressing an archive in another format (counts its bytes read).
+    Unpacking = 1,
+    /// Computing recovery data (counts protected bytes processed).
+    Recovery = 2,
+    /// Waiting for the disk to confirm the data is stored (no count).
+    Saving = 3,
+    /// Reading a new archive back and checking it (counts its bytes).
+    Checking = 4,
+}
+
+impl Stage {
+    /// What the stage is doing, for a progress display.
+    pub fn label(self) -> &'static str {
+        match self {
+            Stage::Files => "Working",
+            Stage::Unpacking => "Unpacking",
+            Stage::Recovery => "Adding recovery data",
+            Stage::Saving => "Saving to disk",
+            Stage::Checking => "Checking the new archive",
+        }
+    }
+}
+
+impl Progress {
+    pub fn stage(&self) -> Stage {
+        match self.stage.load(Ordering::Relaxed) {
+            1 => Stage::Unpacking,
+            2 => Stage::Recovery,
+            3 => Stage::Saving,
+            4 => Stage::Checking,
+            _ => Stage::Files,
+        }
+    }
+
+    /// Start `stage`, `total` long (0 if unknown), with its count at zero.
+    pub fn set_stage(&self, stage: Stage, total: u64) {
+        self.stage_done.store(0, Ordering::Relaxed);
+        self.stage_total.store(total, Ordering::Relaxed);
+        self.stage.store(stage as u8, Ordering::Release);
+    }
 }
 
 /// Options for [`create`] and [`append`].
@@ -482,6 +541,8 @@ impl Engine {
                 for (off, len) in ext {
                     if off > logical {
                         segs.push(Segment::Hole(off - logical));
+                        // Holes are not read, but count towards the file's size.
+                        self.progress.bytes_read.fetch_add(off - logical, Ordering::Relaxed);
                     }
                     file.seek(SeekFrom::Start(off)).at(&item.source)?;
                     let mut r = (&mut file).take(len);
@@ -493,6 +554,7 @@ impl Engine {
                 }
                 if logical < md.size() {
                     segs.push(Segment::Hole(md.size() - logical));
+                    self.progress.bytes_read.fetch_add(md.size() - logical, Ordering::Relaxed);
                     logical = md.size();
                 }
             }
@@ -756,6 +818,19 @@ fn validate(opts: &WriteOptions) -> Result<()> {
     Ok(())
 }
 
+fn stage(opts: &WriteOptions, s: Stage, total: u64) {
+    if let Some(p) = &opts.progress {
+        p.set_stage(s, total);
+    }
+}
+
+/// Add recovery data, reporting it as [`Stage::Recovery`].
+fn protect(file: &mut File, trailer: &Trailer, opts: &WriteOptions) -> Result<Trailer> {
+    stage(opts, Stage::Recovery, trailer.protected_len);
+    let done = opts.progress.as_ref().map(|p| &p.stage_done);
+    recovery::protect_with_progress(file, trailer, opts.recovery_ppm, done)
+}
+
 fn file_bytes(items: &[ScanItem]) -> u64 {
     items.iter().filter(|i| i.entry.kind() == Kind::File).map(|i| i.entry.size).sum()
 }
@@ -764,6 +839,7 @@ fn set_totals(progress: &Option<Arc<Progress>>, items: &[ScanItem]) {
     if let Some(p) = progress {
         p.total_files.store(items.len() as u64, Ordering::Relaxed);
         p.total_bytes.store(file_bytes(items), Ordering::Relaxed);
+        p.set_stage(Stage::Files, 0);
     }
 }
 
@@ -859,10 +935,11 @@ pub fn create(
             let (sink, trailer, mut summary) = engine.finish(Index::default(), false, &opts.label, &header_bytes)?;
             drop(sink);
             if opts.recovery_ppm > 0 {
-                let t = recovery::protect(&mut file, &trailer, opts.recovery_ppm)?;
+                let t = protect(&mut file, &trailer, opts)?;
                 summary.recovery_bytes = t.recovery_len;
                 summary.archive_bytes = t.protected_len + t.recovery_len + TRAILER_LEN as u64;
             }
+            stage(opts, Stage::Saving, 0);
             file.sync_all()?;
             // Default permissions like any new file (tempfile uses 0600).
             let mode = 0o666 & !sys::umask();
@@ -944,11 +1021,13 @@ pub fn append(
     engine.add_items(&items)?;
     let (sink, new_trailer, mut summary) = engine.finish(index, snapshot, &opts.label, &header_bytes)?;
     drop(sink);
+    stage(opts, Stage::Saving, 0);
     file.sync_data()?;
     if opts.recovery_ppm > 0 {
-        let t = recovery::protect(&mut file, &new_trailer, opts.recovery_ppm)?;
+        let t = protect(&mut file, &new_trailer, opts)?;
         summary.recovery_bytes = t.recovery_len;
         summary.archive_bytes = t.protected_len + t.recovery_len + TRAILER_LEN as u64;
+        stage(opts, Stage::Saving, 0);
     }
     file.sync_all()?;
     Ok(summary)

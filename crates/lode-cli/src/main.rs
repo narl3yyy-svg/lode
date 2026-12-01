@@ -21,7 +21,7 @@ use lode::crypto::{Credential, KdfParams, PublicKey, SecretKey};
 use lode::extract::{ExtractOptions, Overwrite};
 use lode::reader::Archive;
 use lode::scan::{Glob, ScanOptions};
-use lode::writer::{Output, Progress, WriteOptions};
+use lode::writer::{Output, Progress, Stage, WriteOptions};
 
 use args::{flag, opt, Command, Matches, Pos};
 use err::{anyhow, bail, Context, Result};
@@ -842,16 +842,27 @@ fn cmd_extract_foreign(a: ExtractArgs, quiet: bool, cancel: Arc<AtomicBool>) -> 
         Overwrite::Never
     };
     let select = |p: &[u8]| matches_patterns(p, &a.patterns);
+    // Other formats do not always say how big their files are (a single .gz
+    // does not), so the meter follows the compressed bytes read.
+    let progress = Arc::new(Progress::default());
+    let meter =
+        (!quiet && io::stderr().is_terminal()).then(|| Meter::start_extract(Arc::clone(&progress), "Extracting"));
     let r = with_foreign_password(&a.keys, |pw| {
+        progress.set_stage(Stage::Unpacking, std::fs::metadata(&a.archive).map(|m| m.len()).unwrap_or(0));
         let o = lode::foreign::ForeignExtract {
             passphrase: pw,
             overwrite,
             select: Some(&select),
-            progress: None,
+            progress: Some(&progress.bytes_written),
+            input_progress: Some(&progress.stage_done),
             cancel: Some(&cancel),
         };
         lode::foreign::extract(&a.archive, &a.dest, &o)
-    })?;
+    });
+    if let Some(m) = meter {
+        m.stop();
+    }
+    let r = r?;
     for w in &r.warnings {
         eprintln!("warning: {w}");
     }
@@ -1136,7 +1147,7 @@ fn cmd_verify(a: VerifyArgs, quiet: bool) -> Result<ExitCode> {
     let progress = Arc::new(Progress::default());
     progress.total_bytes.store(archive.file_len(), Ordering::Relaxed);
     let meter = (!quiet && io::stderr().is_terminal()).then(|| Meter::start_verify(Arc::clone(&progress), "Verifying"));
-    let rep = lode::verify::verify(&archive, Some(&progress));
+    let rep = lode::verify::verify(&archive, Some(&progress.bytes_read));
     if let Some(m) = meter {
         m.stop();
     }

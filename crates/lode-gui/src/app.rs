@@ -12,6 +12,7 @@ use lode::zeroize::{Zeroize, Zeroizing};
 use lode::catalog::{Entry, Kind};
 use lode::crypto::{Credential, SecretKey};
 use lode::extract::Overwrite;
+use lode::writer::Stage;
 
 use crate::config::{Config, Lock, ThemeChoice};
 use crate::filedialog::{FileDialog, Kind as DialogKind, Outcome as DialogOutcome};
@@ -1096,7 +1097,15 @@ impl LodeApp {
             }
         }
         let shot_frame: u32 = std::env::var("LODE_SHOT_FRAME").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
-        if n == shot_frame && self.job.is_none() || n == shot_frame + 3000 {
+        // LODE_SHOT_JOB_MS=N: take the shot while a job runs, N ms after it started.
+        let mid_job = std::env::var("LODE_SHOT_JOB_MS")
+            .ok()
+            .and_then(|v| v.parse::<u128>().ok())
+            .is_some_and(|ms| self.job.as_ref().is_some_and(|j| j.started.elapsed().as_millis() >= ms));
+        if n == shot_frame && self.job.is_none() && std::env::var_os("LODE_SHOT_JOB_MS").is_none()
+            || mid_job
+            || n == shot_frame + 3000
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| {
                 let (w, h) = (img.size[0] as u32, img.size[1] as u32);
                 let rgba: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
@@ -1952,25 +1961,34 @@ impl LodeApp {
     }
 
     fn progress_body(ui: &mut egui::Ui, job: &Job, p: &theme::Palette) {
+        let (stage, since) = job.stage();
         let (done, total) = job.counts();
-        let elapsed = job.started.elapsed().as_secs_f64().max(0.001);
+        let elapsed = since.elapsed().as_secs_f64().max(0.001);
+        // After the main work, say what is still going on rather than
+        // sitting at 100 %.
+        let step = match stage {
+            Stage::Files => String::new(),
+            Stage::Unpacking => "Reading the archive · ".into(),
+            s => format!("{} · ", s.label()),
+        };
         match job.fraction() {
             Some(f) => {
                 ui.add(
                     egui::ProgressBar::new(f).fill(p.accent).desired_height(10.0).corner_radius(CornerRadius::same(5)),
                 );
                 let rate = done as f64 / elapsed;
-                let eta = if rate > 0.0 && total > done {
-                    format!(" · about {}s left", ((total - done) as f64 / rate).ceil())
-                } else {
-                    String::new()
+                let eta = match ((total - done.min(total)) as f64 / rate).ceil() {
+                    s if rate > 0.0 && total > done && elapsed > 0.5 => format!(" · {}", time_left(s)),
+                    _ => String::new(),
                 };
-                theme::muted(ui, format!("{} of {} · {}/s{eta}", human(done), human(total), human(rate as u64)));
+                theme::muted(ui, format!("{step}{} of {} · {}/s{eta}", human(done), human(total), human(rate as u64)));
             }
             None => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    theme::muted(ui, "Working… (deriving keys and reading the index)");
+                    let text =
+                        if stage == Stage::Files { job.waiting.to_string() } else { format!("{}…", stage.label()) };
+                    theme::muted(ui, text);
                 });
             }
         }
@@ -2245,6 +2263,16 @@ impl LodeApp {
         if let Some(Prompt::Exists { retry, .. }) = self.prompt.take() {
             retry(self, ctx, ow);
         }
+    }
+}
+
+/// "about 5s left", "about 3 min left", "about 1 h 10 min left".
+fn time_left(secs: f64) -> String {
+    let s = secs.max(1.0) as u64;
+    match s {
+        0..=59 => format!("about {s}s left"),
+        60..=3599 => format!("about {} min left", s.div_ceil(60)),
+        _ => format!("about {} h {} min left", s / 3600, (s % 3600) / 60),
     }
 }
 

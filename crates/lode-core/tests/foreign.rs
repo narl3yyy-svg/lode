@@ -48,7 +48,7 @@ fn roundtrip(name: &str, make: &str) {
     let paths: Vec<String> = listing.entries.iter().map(|e| String::from_utf8_lossy(&e.path).into_owned()).collect();
     assert!(paths.iter().any(|p| p == "src/hello.txt"), "{paths:?}");
     assert!(paths.iter().any(|p| p == "src/sub/data.bin"), "{paths:?}");
-    assert!(foreign::test(&arc, None, None).unwrap() > 100_000);
+    assert!(foreign::test(&arc, None, None, None).unwrap() > 100_000);
     let out = d.path().join("out");
     let rep = foreign::extract(&arc, &out, &ForeignExtract::default()).unwrap();
     assert!(rep.files >= 3, "{rep:?}");
@@ -199,4 +199,35 @@ fn single_compressed_files() {
         foreign::extract(&d.path().join("notes.txt.zst"), &d.path().join("z"), &ForeignExtract::default()).unwrap();
         assert_eq!(fs::read_to_string(d.path().join("z/notes.txt")).unwrap(), text);
     }
+}
+
+/// A single compressed file has no size in its header, so progress comes
+/// from how much of the compressed file has been read.
+#[test]
+fn single_gz_reports_input_progress() {
+    if !foreign::available() || !have("gzip") {
+        eprintln!("libarchive or gzip not available, skipping");
+        return;
+    }
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let d = lode::tmp::tempdir().unwrap();
+    let data: Vec<u8> = (0..3_000_000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+    fs::write(d.path().join("big.bin"), &data).unwrap();
+    sh(d.path(), "gzip -1 big.bin");
+    let arc = d.path().join("big.bin.gz");
+    let len = fs::metadata(&arc).unwrap().len();
+    let listing = foreign::list(&arc, None).unwrap();
+    assert_eq!(listing.entries.iter().map(|e| e.size).sum::<u64>(), 0, "size is unknown up front");
+
+    let (written, input) = (AtomicU64::new(0), AtomicU64::new(0));
+    let o = ForeignExtract { progress: Some(&written), input_progress: Some(&input), ..Default::default() };
+    foreign::extract(&arc, &d.path().join("out"), &o).unwrap();
+    assert_eq!(written.load(Ordering::Relaxed), data.len() as u64);
+    let read = input.load(Ordering::Relaxed);
+    assert!(read > len / 2 && read <= len, "read {read} of {len}");
+    assert_eq!(fs::read(d.path().join("out/big.bin")).unwrap(), data);
+
+    let input = AtomicU64::new(0);
+    assert_eq!(foreign::test(&arc, None, None, Some(&input)).unwrap(), data.len() as u64);
+    assert!(input.load(Ordering::Relaxed) > len / 2);
 }

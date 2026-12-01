@@ -637,7 +637,9 @@ fn streaming_output() {
     // Recovery can be added afterwards.
     let mut f = fs::File::options().read(true).write(true).open(&path).unwrap();
     let t = lode::reader::latest_trailer(&f).unwrap();
-    lode::recovery::protect(&mut f, &t, 30_000).unwrap();
+    let done = std::sync::atomic::AtomicU64::new(0);
+    lode::recovery::protect_with_progress(&mut f, &t, 30_000, Some(&done)).unwrap();
+    assert_eq!(done.load(std::sync::atomic::Ordering::Relaxed), t.protected_len, "recovery progress reaches the end");
     assert!(lode::recovery::check(&f, false).unwrap().clean());
     let out = e.root.join("out2");
     extract_all(&path, &[], &out);
@@ -733,4 +735,39 @@ fn random_corruption_never_panics() {
             }
         }
     }
+}
+
+/// Progress counts every byte, then reports the steps after the files
+/// (recovery data, saving) instead of sitting at 100 %.
+#[test]
+fn progress_reports_every_stage() {
+    use lode::writer::{Progress, Stage};
+    use std::sync::atomic::Ordering;
+    let e = env();
+    let p = Arc::new(Progress::default());
+    let mut o = opts();
+    o.recovery_ppm = 30_000;
+    o.progress = Some(Arc::clone(&p));
+    let path = e.root.join("progress.lode");
+    create(Output::Path { path: path.clone(), overwrite: false }, None, std::slice::from_ref(&e.src), &o).unwrap();
+    let total = p.total_bytes.load(Ordering::Relaxed);
+    assert!(total > 0);
+    assert_eq!(p.bytes_read.load(Ordering::Relaxed), total);
+    assert_eq!(p.stage(), Stage::Saving, "the last step is saving to disk");
+
+    // A verify reports into any counter, e.g. a check stage.
+    let a = lode::reader::Archive::open(&path, &[]).unwrap();
+    p.set_stage(Stage::Checking, a.file_len());
+    assert_eq!(p.stage_done.load(Ordering::Relaxed), 0);
+    assert!(lode::verify::verify(&a, Some(&p.stage_done)).unwrap().ok());
+    let checked = p.stage_done.load(Ordering::Relaxed);
+    assert!(checked > 0 && checked <= a.file_len(), "{checked} of {}", a.file_len());
+
+    // Extraction counts every byte too, holes of sparse files included.
+    let p = Arc::new(Progress::default());
+    let all = a.view(None).unwrap();
+    let files: u64 = all.iter().filter(|e| e.kind() == lode::catalog::Kind::File).map(|e| e.size).sum();
+    let x = lode::extract::ExtractOptions { progress: Some(Arc::clone(&p)), ..Default::default() };
+    lode::extract::extract(&Arc::new(a), &all, &all, &e.root.join("progress-out"), &x).unwrap();
+    assert_eq!(p.bytes_written.load(Ordering::Relaxed), files);
 }

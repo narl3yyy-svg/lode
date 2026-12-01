@@ -3,8 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::path::Path;
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::catalog::{decode_catalog, DataInfo, Generation, Index, Kind, RecordInfo, Segment};
 use crate::crypto::{unlock, Credential, Keys};
@@ -14,7 +13,6 @@ use crate::format::{
     RECORD_HEADER_LEN, RECORD_MAGIC,
 };
 use crate::reader::{read_at, Archive};
-use crate::writer::Progress;
 
 /// Result of a full logical verification.
 #[derive(Debug, Default, Clone)]
@@ -35,7 +33,8 @@ impl VerifyReport {
 
 /// Decrypt, decompress and hash-check every record, and check that every file
 /// in every generation references existing chunks.
-pub fn verify(archive: &Archive, progress: Option<&Arc<Progress>>) -> Result<VerifyReport> {
+/// `progress`, if given, is increased by the stored size of each record read.
+pub fn verify(archive: &Archive, progress: Option<&AtomicU64>) -> Result<VerifyReport> {
     let idx = archive.index();
     let mut rep = VerifyReport { records: idx.records.len() as u64, ..Default::default() };
     let results: Vec<(u64, std::result::Result<u64, String>)> = crate::par::map(&idx.records, |r| {
@@ -45,7 +44,7 @@ pub fn verify(archive: &Archive, progress: Option<&Arc<Progress>>) -> Result<Ver
             RecordType::Index => Ok(0),
         };
         if let Some(p) = progress {
-            p.bytes_read.fetch_add(r.len, Ordering::Relaxed);
+            p.fetch_add(r.len, Ordering::Relaxed);
         }
         (r.seq, res.map_err(|e| e.to_string()))
     });

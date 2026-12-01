@@ -35,6 +35,7 @@ struct Lib {
     support_format_all: unsafe extern "C" fn(*mut Archive) -> c_int,
     support_format_raw: unsafe extern "C" fn(*mut Archive) -> c_int,
     filter_count: unsafe extern "C" fn(*mut Archive) -> c_int,
+    filter_bytes: unsafe extern "C" fn(*mut Archive, c_int) -> i64,
     add_passphrase: unsafe extern "C" fn(*mut Archive, *const c_char) -> c_int,
     open_filename: unsafe extern "C" fn(*mut Archive, *const c_char, usize) -> c_int,
     next_header: unsafe extern "C" fn(*mut Archive, *mut *mut ArchiveEntry) -> c_int,
@@ -71,6 +72,7 @@ fn lib() -> Option<&'static Lib> {
             support_format_all: sym!("archive_read_support_format_all"),
             support_format_raw: sym!("archive_read_support_format_raw"),
             filter_count: sym!("archive_filter_count"),
+            filter_bytes: sym!("archive_filter_bytes"),
             add_passphrase: sym!("archive_read_add_passphrase"),
             open_filename: sym!("archive_read_open_filename"),
             next_header: sym!("archive_read_next_header"),
@@ -290,8 +292,21 @@ impl Reader {
             .unwrap_or_else(|| "archive".into())
     }
 
+    /// Bytes of the archive file read so far (before decompression).
+    fn bytes_in(&self) -> u64 {
+        // SAFETY: valid handle; -1 is the last filter, which reads the file.
+        unsafe { (self.lib.filter_bytes)(self.a, -1) }.max(0) as u64
+    }
+
     /// Copy the current entry's data to `out`; returns bytes copied.
-    fn copy_data(&mut self, path: &Path, out: &mut dyn Write, progress: Option<&AtomicU64>) -> Result<u64> {
+    /// `progress` counts the bytes copied, `input` is set to [`Self::bytes_in`].
+    fn copy_data(
+        &mut self,
+        path: &Path,
+        out: &mut dyn Write,
+        progress: Option<&AtomicU64>,
+        input: Option<&AtomicU64>,
+    ) -> Result<u64> {
         let mut buf = vec![0u8; 1 << 16];
         let mut total = 0u64;
         loop {
@@ -308,6 +323,9 @@ impl Reader {
             if let Some(p) = progress {
                 p.fetch_add(n as u64, Ordering::Relaxed);
             }
+            if let Some(i) = input {
+                i.store(self.bytes_in(), Ordering::Relaxed);
+            }
         }
     }
 
@@ -319,12 +337,21 @@ impl Reader {
 
 /// List an archive's contents.
 pub fn list(path: &Path, passphrase: Option<&[u8]>) -> Result<Listing> {
+    list_with_progress(path, passphrase, None)
+}
+
+/// [`list`], setting `input` to the bytes of the archive file read so far
+/// (listing a compressed tar or a single `.gz` reads all of it).
+pub fn list_with_progress(path: &Path, passphrase: Option<&[u8]>, input: Option<&AtomicU64>) -> Result<Listing> {
     let mut r = Reader::open(path, passphrase)?;
     let mut entries = Vec::new();
     let mut encrypted = false;
     while let Some(e) = r.next(path)? {
         encrypted |= e.encrypted;
         r.skip();
+        if let Some(i) = input {
+            i.store(r.bytes_in(), Ordering::Relaxed);
+        }
         if !e.path.is_empty() {
             entries.push(e);
         }
@@ -342,12 +369,21 @@ pub fn list(path: &Path, passphrase: Option<&[u8]>) -> Result<Listing> {
 
 /// Read every byte of every entry, so the format's own checksums (zip CRC,
 /// 7z CRC, ...) are checked. Returns the number of bytes read.
-pub fn test(path: &Path, passphrase: Option<&[u8]>, progress: Option<&AtomicU64>) -> Result<u64> {
+///
+/// `progress` counts the bytes of the files; `input` is set to the bytes of
+/// the archive file read so far (useful when the files' sizes are unknown,
+/// as for a single `.gz` or `.xz` file).
+pub fn test(
+    path: &Path,
+    passphrase: Option<&[u8]>,
+    progress: Option<&AtomicU64>,
+    input: Option<&AtomicU64>,
+) -> Result<u64> {
     let mut r = Reader::open(path, passphrase)?;
     let mut total = 0;
     while let Some(e) = r.next(path)? {
         if e.kind == ForeignKind::File {
-            total += r.copy_data(path, &mut std::io::sink(), progress)?;
+            total += r.copy_data(path, &mut std::io::sink(), progress, input)?;
         }
     }
     Ok(total)
@@ -359,7 +395,7 @@ pub fn check_passphrase(path: &Path, passphrase: &[u8]) -> Result<bool> {
     let mut r = Reader::open(path, Some(passphrase))?;
     while let Some(e) = r.next(path)? {
         if e.encrypted && e.kind == ForeignKind::File {
-            return match r.copy_data(path, &mut std::io::sink(), None) {
+            return match r.copy_data(path, &mut std::io::sink(), None, None) {
                 Ok(_) => Ok(true),
                 Err(Error::KeyRequired) | Err(Error::Corrupt(_)) => Ok(false),
                 Err(e) => Err(e),
@@ -379,7 +415,11 @@ pub struct ForeignExtract<'a> {
     pub overwrite: Overwrite,
     /// Only entries for which this returns true (default: all).
     pub select: Option<Selector<'a>>,
+    /// Counts the bytes of the files written.
     pub progress: Option<&'a AtomicU64>,
+    /// Set to the bytes of the archive file read so far (useful when the
+    /// files' sizes are unknown, as for a single `.gz` or `.xz` file).
+    pub input_progress: Option<&'a AtomicU64>,
     pub cancel: Option<&'a AtomicBool>,
 }
 
@@ -393,6 +433,9 @@ pub fn extract(path: &Path, dest: &Path, opts: &ForeignExtract<'_>) -> Result<Ex
     while let Some(e) = r.next(path)? {
         if opts.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(Error::Cancelled);
+        }
+        if let Some(i) = opts.input_progress {
+            i.store(r.bytes_in(), Ordering::Relaxed);
         }
         if e.path.is_empty() || !opts.select.is_none_or(|f| f(&e.path)) {
             r.skip();
@@ -423,7 +466,7 @@ pub fn extract(path: &Path, dest: &Path, opts: &ForeignExtract<'_>) -> Result<Ex
             }
             ForeignKind::File => match w.file(&e.path) {
                 Ok(Some(mut f)) => {
-                    let n = r.copy_data(path, &mut f, opts.progress)?;
+                    let n = r.copy_data(path, &mut f, opts.progress, opts.input_progress)?;
                     w.finish_file(&f, &e.path, e.mode, e.mtime, n);
                     done.insert(e.path.clone());
                 }
@@ -439,7 +482,7 @@ pub fn extract(path: &Path, dest: &Path, opts: &ForeignExtract<'_>) -> Result<Ex
                 let mut target = e.link_target.clone();
                 if e.encrypted {
                     let mut data = Vec::new();
-                    r.copy_data(path, &mut data, None)?;
+                    r.copy_data(path, &mut data, None, None)?;
                     target = data;
                 }
                 if target.is_empty() || target.contains(&0) {

@@ -1,5 +1,6 @@
 //! Long-running operations on background threads.
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
@@ -11,7 +12,7 @@ use lode::catalog::Entry;
 use lode::crypto::Credential;
 use lode::extract::{ExtractOptions, ExtractReport, Overwrite};
 use lode::reader::Archive;
-use lode::writer::{Output, Progress, Summary, WriteOptions};
+use lode::writer::{Output, Progress, Stage, Summary, WriteOptions};
 use lode::zeroize::Zeroizing;
 
 /// An archive in another format (zip, 7z, tar, ...), read with libarchive.
@@ -73,8 +74,14 @@ pub struct Job {
     pub title: String,
     pub progress: Arc<Progress>,
     pub cancel: Arc<AtomicBool>,
+    /// When the job started (the screenshot tests take a shot mid-job).
+    #[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
     pub started: Instant,
     pub basis: Basis,
+    /// Shown with a spinner while there is nothing to count.
+    pub waiting: &'static str,
+    /// The stage last shown and when it was first seen (for its speed).
+    stage_seen: Cell<(Stage, Instant)>,
     rx: Receiver<Outcome>,
 }
 
@@ -95,7 +102,22 @@ impl Job {
             let _ = tx.send(out);
             ctx2.request_repaint();
         });
-        Self { title: title.into(), progress, cancel, started: Instant::now(), basis, rx }
+        let now = Instant::now();
+        Self {
+            title: title.into(),
+            progress,
+            cancel,
+            started: now,
+            basis,
+            waiting: "Working…",
+            stage_seen: Cell::new((Stage::Files, now)),
+            rx,
+        }
+    }
+
+    fn waiting(mut self, text: &'static str) -> Self {
+        self.waiting = text;
+        self
     }
 
     /// `Some` once the job has finished.
@@ -107,13 +129,30 @@ impl Job {
         }
     }
 
-    pub fn fraction(&self) -> Option<f32> {
-        let (done, total) = self.counts();
-        (self.basis != Basis::Indeterminate && total > 0).then(|| (done as f64 / total as f64).clamp(0.0, 1.0) as f32)
+    /// The current stage, and when it started.
+    pub fn stage(&self) -> (Stage, Instant) {
+        let now = self.progress.stage();
+        let (seen, since) = self.stage_seen.get();
+        if seen == now {
+            return (seen, since);
+        }
+        let t = Instant::now();
+        self.stage_seen.set((now, t));
+        (now, t)
     }
 
+    pub fn fraction(&self) -> Option<f32> {
+        let (done, total) = self.counts();
+        let counted = self.basis != Basis::Indeterminate || self.progress.stage() != Stage::Files;
+        (counted && total > 0).then(|| (done as f64 / total as f64).clamp(0.0, 1.0) as f32)
+    }
+
+    /// Bytes done and total for the current stage.
     pub fn counts(&self) -> (u64, u64) {
         let p = &self.progress;
+        if p.stage() != Stage::Files {
+            return (p.stage_done.load(Ordering::Relaxed), p.stage_total.load(Ordering::Relaxed));
+        }
         let done = match self.basis {
             Basis::Written => p.bytes_written.load(Ordering::Relaxed),
             _ => p.bytes_read.load(Ordering::Relaxed),
@@ -138,7 +177,7 @@ fn err_outcome(e: lode::Error) -> Outcome {
 pub fn create(ctx: &egui::Context, inputs: Vec<PathBuf>, output: PathBuf, mut opts: WriteOptions) -> Job {
     let title = format!("Creating {}", file_name(&output));
     Job::spawn(ctx, title, Basis::Read, move |progress, cancel| {
-        opts.progress = Some(progress);
+        opts.progress = Some(Arc::clone(&progress));
         opts.cancel = Some(cancel);
         let mut summary =
             match lode::writer::create(Output::Path { path: output.clone(), overwrite: false }, None, &inputs, &opts) {
@@ -150,7 +189,7 @@ pub fn create(ctx: &egui::Context, inputs: Vec<PathBuf>, output: PathBuf, mut op
         // when the files are needed.
         // The data key reads it back even when only an SSH public key was given.
         let creds: Vec<Credential> = summary.data_key.take().map(Credential::DataKey).into_iter().collect();
-        let check = Archive::open(&output, &creds).and_then(|a| lode::verify::verify(&a, None));
+        let check = check_new(&output, &creds, &progress);
         match check {
             Ok(rep) if rep.ok() => Outcome::Created { path: output, summary },
             Ok(rep) => Outcome::Failed(format!(
@@ -165,6 +204,13 @@ pub fn create(ctx: &egui::Context, inputs: Vec<PathBuf>, output: PathBuf, mut op
             )),
         }
     })
+}
+
+/// Read a new archive back and check every record, as [`Stage::Checking`].
+fn check_new(path: &Path, creds: &[Credential], progress: &Progress) -> lode::Result<lode::verify::VerifyReport> {
+    let a = Archive::open(path, creds)?;
+    progress.set_stage(Stage::Checking, a.file_len());
+    lode::verify::verify(&a, Some(&progress.stage_done))
 }
 
 pub fn open(ctx: &egui::Context, path: PathBuf, creds: Vec<Credential>) -> Job {
@@ -200,6 +246,7 @@ pub fn open_with_ssh(
         }
         open_now(path, &creds)
     })
+    .waiting("Opening… (deriving keys and reading the index)")
 }
 
 fn open_now(path: PathBuf, creds: &[Credential]) -> Outcome {
@@ -262,7 +309,7 @@ pub fn verify(ctx: &egui::Context, archive: Arc<Archive>) -> Job {
             }),
             _ => None,
         };
-        match lode::verify::verify(&archive, Some(&progress)) {
+        match lode::verify::verify(&archive, Some(&progress.bytes_read)) {
             Ok(rep) => Outcome::Verified { problems: rep.problems, physical_note, bytes: rep.bytes_verified },
             Err(e) => err_outcome(e),
         }
@@ -299,6 +346,7 @@ pub fn repair(ctx: &egui::Context, path: PathBuf) -> Job {
             Err(e) => err_outcome(e),
         }
     })
+    .waiting("Checking every part of the archive…")
 }
 
 fn foreign_view(entries: Vec<lode::foreign::ForeignEntry>) -> Vec<Entry> {
@@ -339,8 +387,13 @@ fn foreign_err(e: lode::Error) -> Outcome {
 /// Open an archive in another format.
 pub fn open_foreign(ctx: &egui::Context, path: PathBuf, pw: Option<Zeroizing<Vec<u8>>>) -> Job {
     let title = format!("Opening {}", file_name(&path));
-    Job::spawn(ctx, title, Basis::Indeterminate, move |_, _| {
-        let listing = match lode::foreign::list(&path, pw.as_ref().map(|p| p.as_slice())) {
+    Job::spawn(ctx, title, Basis::Indeterminate, move |progress, _| {
+        progress.set_stage(Stage::Unpacking, file_len(&path));
+        let listing = match lode::foreign::list_with_progress(
+            &path,
+            pw.as_ref().map(|p| p.as_slice()),
+            Some(&progress.stage_done),
+        ) {
             Ok(l) => l,
             Err(lode::Error::KeyRequired) if pw.is_none() => return Outcome::NeedPassword(path),
             Err(e) => return foreign_err(e),
@@ -409,12 +462,17 @@ pub fn extract_foreign(
     let title = format!("Extracting to {}", dest.display());
     Job::spawn(ctx, title, Basis::Written, move |progress, cancel| {
         progress.total_bytes.store(total, Ordering::Relaxed);
+        if total == 0 {
+            // Sizes unknown (a single .gz or .xz file): count the compressed bytes.
+            progress.set_stage(Stage::Unpacking, file_len(&path));
+        }
         let sel = |p: &[u8]| select.as_ref().is_none_or(|s| s.contains(p));
         let o = lode::foreign::ForeignExtract {
             passphrase: pw.as_ref().map(|p| p.as_slice()),
             overwrite,
             select: Some(&sel),
             progress: Some(&progress.bytes_written),
+            input_progress: Some(&progress.stage_done),
             cancel: Some(&cancel),
         };
         match lode::foreign::extract(&path, &dest, &o) {
@@ -432,7 +490,11 @@ pub fn test_foreign(ctx: &egui::Context, path: PathBuf, pw: Option<Zeroizing<Vec
     let title = format!("Testing {}", file_name(&path));
     Job::spawn(ctx, title, Basis::Read, move |progress, _| {
         progress.total_bytes.store(total, Ordering::Relaxed);
-        match lode::foreign::test(&path, pw.as_ref().map(|p| p.as_slice()), Some(&progress.bytes_read)) {
+        if total == 0 {
+            progress.set_stage(Stage::Unpacking, file_len(&path));
+        }
+        let pw = pw.as_ref().map(|p| p.as_slice());
+        match lode::foreign::test(&path, pw, Some(&progress.bytes_read), Some(&progress.stage_done)) {
             Ok(bytes) => Outcome::Verified { problems: Vec::new(), physical_note: None, bytes },
             Err(lode::Error::Corrupt(msg)) => Outcome::Verified { problems: vec![msg], physical_note: None, bytes: 0 },
             Err(e) => foreign_err(e),
@@ -446,7 +508,7 @@ pub fn test_foreign(ctx: &egui::Context, path: PathBuf, pw: Option<Zeroizing<Vec
 /// a password-protected `.lode` with the same password.
 pub fn convert(ctx: &egui::Context, path: PathBuf, pw: Option<Zeroizing<Vec<u8>>>, recovery_ppm: u32) -> Job {
     let title = format!("Converting {} to .lode", file_name(&path));
-    Job::spawn(ctx, title, Basis::Indeterminate, move |_, cancel| {
+    Job::spawn(ctx, title, Basis::Read, move |progress, cancel| {
         let dir = path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
         let stem = file_name(&path);
         let stem = stem
@@ -464,8 +526,10 @@ pub fn convert(ctx: &egui::Context, path: PathBuf, pw: Option<Zeroizing<Vec<u8>>
             Ok(t) => t,
             Err(e) => return Outcome::Failed(format!("Cannot write in {}: {e}", dir.display())),
         };
+        progress.set_stage(Stage::Unpacking, file_len(&path));
         let o = lode::foreign::ForeignExtract {
             passphrase: pw.as_ref().map(|p| p.as_slice()),
+            input_progress: Some(&progress.stage_done),
             cancel: Some(&cancel),
             ..Default::default()
         };
@@ -479,7 +543,12 @@ pub fn convert(ctx: &egui::Context, path: PathBuf, pw: Option<Zeroizing<Vec<u8>>
         if inputs.is_empty() {
             return Outcome::Failed("The archive is empty.".into());
         }
-        let mut opts = WriteOptions { recovery_ppm, cancel: Some(cancel), ..Default::default() };
+        let mut opts = WriteOptions {
+            recovery_ppm,
+            progress: Some(Arc::clone(&progress)),
+            cancel: Some(cancel),
+            ..Default::default()
+        };
         if let Some(p) = &pw {
             opts.passwords.push(p.clone());
         }
@@ -490,13 +559,17 @@ pub fn convert(ctx: &egui::Context, path: PathBuf, pw: Option<Zeroizing<Vec<u8>>
             };
         // The data key reads it back even when only an SSH public key was given.
         let creds: Vec<Credential> = summary.data_key.take().map(Credential::DataKey).into_iter().collect();
-        match Archive::open(&output, &creds).and_then(|a| lode::verify::verify(&a, None)) {
+        match check_new(&output, &creds, &progress) {
             Ok(rep) if rep.ok() => Outcome::Created { path: output, summary },
             Ok(rep) => Outcome::Failed(format!("The new archive failed its check: {}", rep.problems.join("; "))),
             Err(e) => Outcome::Failed(format!("The new archive could not be read back: {e}")),
         }
         // `staging` is removed when it goes out of scope.
     })
+}
+
+fn file_len(p: &Path) -> u64 {
+    std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
 }
 
 pub fn file_name(p: &Path) -> String {

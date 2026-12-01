@@ -4,6 +4,31 @@ All notable changes to Lode are documented here. The project follows
 [Semantic Versioning](https://semver.org/). The on-disk format has its own version
 number, documented in [docs/FORMAT.md](docs/FORMAT.md).
 
+## [0.6.2] - 2026-11-30
+
+### Fixed
+- Progress no longer stops at 100 % while work is still going on. After the files are
+  archived, the desktop app and the command line show *Adding recovery data* with its own
+  bar, then *Saving to disk*, and the desktop app shows *Checking the new archive* while it
+  reads the new archive back. On a 2 GB file these steps took several seconds with no
+  sign of progress.
+- Extracting a single compressed file (`.gz`, `.xz`, `.bz2`, `.zst`) showed only a
+  spinner labelled "deriving keys and reading the index", because such a file does not
+  record its size. The bar now follows how much of the compressed file has been read.
+  The same applies to *Test* and to opening other formats.
+- *Convert to .lode* showed only a spinner for the whole job. It now shows the
+  unpacking, the archiving and the checking, each with a bar.
+- The command line shows a progress meter when extracting other formats (zip, 7z, tar, …).
+- The progress of sparse files (disk images, some game files) stopped short of 100 %,
+  because their holes were not counted. A mostly empty 32 MB file ended at about 6 %.
+- Time left is shown in minutes and hours for long jobs, instead of thousands of seconds.
+
+### Changed
+- Library: `writer::Progress` has a `stage` (`writer::Stage`) with `stage_done` and
+  `stage_total`. `verify::verify` takes the counter to add to (`Option<&AtomicU64>`).
+  `foreign::test` and `ForeignExtract` take an `input_progress` counter, and
+  `foreign::list_with_progress` and `recovery::protect_with_progress` are new.
+
 ## [0.6.1] - 2026-11-29
 
 ### Changed

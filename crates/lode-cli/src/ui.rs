@@ -7,7 +7,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use lode::catalog::Kind;
-use lode::writer::Progress;
+use lode::writer::{Progress, Stage};
 
 pub fn human(n: u64) -> String {
     const U: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
@@ -201,17 +201,39 @@ impl Meter {
         let handle = std::thread::spawn(move || {
             let t0 = Instant::now();
             let mut shown = false;
+            let (mut shown_stage, mut stage_t0) = (Stage::Files, t0);
             while !s.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(200));
                 if t0.elapsed() < Duration::from_millis(600) {
                     continue;
                 }
-                let done = match basis {
-                    Basis::Read => p.bytes_read.load(Ordering::Relaxed),
-                    Basis::Written => p.bytes_written.load(Ordering::Relaxed),
+                let stage = p.stage();
+                if stage != shown_stage {
+                    shown_stage = stage;
+                    stage_t0 = Instant::now();
+                }
+                let (label, done, total) = match (stage, basis) {
+                    (Stage::Files, Basis::Read) => {
+                        (label, p.bytes_read.load(Ordering::Relaxed), p.total_bytes.load(Ordering::Relaxed))
+                    }
+                    (Stage::Files, Basis::Written) => {
+                        (label, p.bytes_written.load(Ordering::Relaxed), p.total_bytes.load(Ordering::Relaxed))
+                    }
+                    // Unpacking another format is the extraction itself.
+                    (Stage::Unpacking, _) => {
+                        (label, p.stage_done.load(Ordering::Relaxed), p.stage_total.load(Ordering::Relaxed))
+                    }
+                    (s, _) => (s.label(), p.stage_done.load(Ordering::Relaxed), p.stage_total.load(Ordering::Relaxed)),
                 };
-                let total = p.total_bytes.load(Ordering::Relaxed);
-                let secs = t0.elapsed().as_secs_f64().max(0.001);
+                if total == 0 && stage != Stage::Files {
+                    eprint!("\r\x1b[K{label}…");
+                    let _ = std::io::stderr().flush();
+                    shown = true;
+                    continue;
+                }
+                // Unpacking another format is the main work, timed from the start.
+                let start = if matches!(stage, Stage::Files | Stage::Unpacking) { t0 } else { stage_t0 };
+                let secs = start.elapsed().as_secs_f64().max(0.001);
                 let rate = done as f64 / secs;
                 let pct = if total > 0 { (done as f64 * 100.0 / total as f64).min(100.0) } else { 0.0 };
                 let width = 24usize;
@@ -222,9 +244,12 @@ impl Meter {
                 } else {
                     String::new()
                 };
-                let files = p.files_done.load(Ordering::Relaxed);
+                let files = match stage {
+                    Stage::Files => format!("  {} files", p.files_done.load(Ordering::Relaxed)),
+                    _ => String::new(),
+                };
                 eprint!(
-                    "\r\x1b[K{label} {bar} {pct:5.1}%  {} / {}  {}/s  {files} files{eta}",
+                    "\r\x1b[K{label} {bar} {pct:5.1}%  {} / {}  {}/s{files}{eta}",
                     human(done),
                     human(total),
                     human(rate as u64)
