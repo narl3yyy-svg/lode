@@ -18,12 +18,12 @@ VALGRIND="valgrind --tool=memcheck --error-exitcode=99 --error-limit=no --leak-c
 
 binary() {
     # --color never: CI sets CARGO_TERM_COLOR=always, which would wrap the line in escapes.
-    cargo test --release -p lode-core --test "$1" --no-run --color never 2>&1 | sed -n 's/.*Executable [^(]*(\(.*\))$/\1/p'
+    cargo test --release -p lode-archive --test "$1" --no-run --color never 2>&1 | sed -n 's/.*Executable [^(]*(\(.*\))$/\1/p'
 }
 
 echo "== constant-time checks (release build)"
 bin=$(binary ctgrind)
-test -x "$bin" || { echo "build failed" >&2; cargo test --release -p lode-core --test ctgrind --no-run; exit 1; }
+test -x "$bin" || { echo "build failed" >&2; cargo test --release -p lode-archive --test ctgrind --no-run; exit 1; }
 $VALGRIND "$bin" --test-threads=1 -q
 
 echo "== the checker catches a leak"

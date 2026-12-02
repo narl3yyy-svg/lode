@@ -15,8 +15,11 @@ categories = ["compression", "command-line-utilities", "cryptography", "filesyst
 
 [workspace.dependencies]
 # Keep this version equal to the workspace version (CI checks it): crates.io
-# needs it to publish the command line, which depends on the library.
-lode-core = { path = "crates/lode-core", version = "0.6.2" }
+# needs it to publish the command line, which depends on the library. The
+# packages are published as lode-archive and lode-archive-cli (the names lode,
+# lode-core and lode-cli belong to other projects); the library is still
+# imported as `lode` and the command is still `lode`.
+lode-archive = { path = "crates/lode-core", version = "0.6.2" }
 
 [profile.release]
 lto = "thin"

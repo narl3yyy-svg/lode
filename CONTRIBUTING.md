@@ -5,7 +5,8 @@ Thank you for helping. A few guidelines keep the project reliable:
 1. **Correctness first.** Every codec, filter and parser needs round-trip and
    malformed-input tests. Changes to the archive format must update
    `docs/FORMAT.md` and keep older archives readable.
-2. **No dependencies in `lode-core` and `lode-cli`.** They use only the Rust standard
+2. **No dependencies in the library and the command line** (`crates/lode-core`, published as
+   `lode-archive`, and `crates/lode-cli`, published as `lode-archive-cli`). They use only the Rust standard
    library, so Lode can always be built and archives can always be read. CI checks this.
    The desktop app may use crates; they are shipped in the offline source bundle
    (`scripts/source-bundle.sh`).
@@ -14,7 +15,7 @@ Thank you for helping. A few guidelines keep the project reliable:
    passing `tools/test-lode-read.py target/debug/lode`.
 4. **Never regenerate the golden corpus.** `crates/lode-core/tests/corpus` holds archives
    written by earlier releases; every release must read them exactly. New format features
-   get new fixtures (`cargo test -p lode-core --test corpus -- --ignored generate` only
+   get new fixtures (`cargo test -p lode-archive --test corpus -- --ignored generate` only
    writes missing ones).
 5. **Before submitting**, run:
    ```bash
@@ -36,7 +37,7 @@ Thank you for helping. A few guidelines keep the project reliable:
    night (`scripts/miri.sh`), which detects undefined behaviour and data races in them.
 9. **Cryptography** changes must pass `scripts/ctgrind.sh` (constant time, needs
    Valgrind); see SECURITY.md.
-10. **Releases** bump `version` in the workspace `Cargo.toml` and the `lode-core` version
+10. **Releases** bump `version` in the workspace `Cargo.toml` and the `lode-archive` version
     under `[workspace.dependencies]` together (CI checks they match), and add a CHANGELOG
     section. The manual page and completions are generated from the command tables in
     `crates/lode-cli/src/main.rs`; there is nothing to edit by hand.

@@ -51,9 +51,12 @@ number, documented in [docs/FORMAT.md](docs/FORMAT.md).
 - A manual page (`man lode`) and bash, zsh and fish completions, generated from the same
   tables as `--help` by `lode __generate man|bash|zsh|fish`. `install.sh` installs them,
   `uninstall.sh` removes them, and the static binary's release archive carries them.
-- The library and the command line are ready for crates.io: metadata, a versioned
-  dependency between them, warning-free documentation for docs.rs, and a CI check that
-  both package and build on their own. (Not published yet.)
+- The library and the command line are ready for crates.io as `lode-archive` and
+  `lode-archive-cli` (the names `lode`, `lode-core` and `lode-cli` belong to other
+  projects): metadata, a versioned dependency between them, warning-free documentation for
+  docs.rs, and a CI check that both package and build on their own. The library is still
+  imported as `lode` and the command is still `lode`; inside the workspace, use
+  `cargo … -p lode-archive` / `-p lode-archive-cli`. (Not published yet.)
 - Library: `prune::{plan, prune, compact}`, `keyslots`, `sshsig`, `crypto::ed25519`,
   `recovery::ppm`, `reader::root_hash`, `reader::Archive::credentials`,
   `ssh::parse_private_ed25519`, `ssh::SshPublic::ed25519`.

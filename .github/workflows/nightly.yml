@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --release -p lode-core --test ct_timing -- --ignored --test-threads=1 --nocapture
+      - run: cargo test --release -p lode-archive --test ct_timing -- --ignored --test-threads=1 --nocapture
 
   miri:
     name: Miri (undefined behaviour in the pure-Rust modules)

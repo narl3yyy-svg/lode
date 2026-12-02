@@ -167,7 +167,7 @@ ensure_rust() {
 
 build_lode() {
   run_logged "Building Lode $LODE_VERSION (first build takes a few minutes)" "$LOG_DIR/build.log" \
-    "$CARGO" build --release --locked --manifest-path "$LODE_ROOT/Cargo.toml" -p lode-cli -p lode-gui
+    "$CARGO" build --release --locked --manifest-path "$LODE_ROOT/Cargo.toml" -p lode-archive-cli -p lode-gui
 }
 
 has_display() { [[ -n "${WAYLAND_DISPLAY:-}" || -n "${DISPLAY:-}" ]]; }

@@ -1,5 +1,5 @@
 [package]
-name = "lode-cli"
+name = "lode-archive-cli"
 description = "Lode: a modern, self-healing, deduplicating archiver for Linux"
 version.workspace = true
 edition.workspace = true
@@ -16,7 +16,7 @@ name = "lode"
 path = "src/main.rs"
 
 [dependencies]
-lode-core.workspace = true
+lode-archive.workspace = true
 
 [features]
 default = ["mount"]

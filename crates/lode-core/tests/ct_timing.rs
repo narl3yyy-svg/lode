@@ -13,7 +13,7 @@
 //! CI), not with `cargo test`:
 //!
 //! ```text
-//! cargo test --release -p lode-core --test ct_timing -- --ignored --test-threads=1 --nocapture
+//! cargo test --release -p lode-archive --test ct_timing -- --ignored --test-threads=1 --nocapture
 //! ```
 
 use lode::crypto::{aes::Aes, chacha, ct, x25519};
