@@ -1,7 +1,8 @@
 //! Block decoding: codecs and filters on arbitrary input, plus round trips.
 #![no_main]
 use libfuzzer_sys::fuzz_target;
-use lode::codec::{cm, decode_block, Codec, Filter};
+use lode::codec::legacy::lcm as cm;
+use lode::codec::{decode_block, Codec, Filter};
 
 fuzz_target!(|data: &[u8]| {
     if data.len() < 4 {

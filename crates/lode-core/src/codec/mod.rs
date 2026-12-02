@@ -10,8 +10,10 @@
 //! the best filter. Readers decode every codec of format v1, including LCM
 //! context mixing, which earlier releases wrote in their "smallest" mode.
 
-pub mod cm;
 pub mod filter;
+pub mod legacy;
+
+use legacy::lcm;
 
 use crate::classify::Class;
 use crate::error::{Error, Result};
@@ -44,7 +46,7 @@ impl Codec {
         match id {
             0 => Ok(Codec::Store),
             1 => Ok(Codec::Zstd { level: param as i32 }),
-            2 if cm::valid_table_bits(param) => Ok(Codec::Lcm { table_bits: param }),
+            2 if lcm::valid_table_bits(param) => Ok(Codec::Lcm { table_bits: param }),
             _ => Err(Error::corrupt(format!("unknown codec {id}/{param}"))),
         }
     }
@@ -193,7 +195,7 @@ pub fn decode_block(codec: Codec, filter: Filter, data: &[u8], raw_len: usize, l
     let mut out = match codec {
         Codec::Store => data.to_vec(),
         Codec::Zstd { .. } => zstd_decompress(data, raw_len)?,
-        Codec::Lcm { table_bits } => cm::decompress(data, raw_len, table_bits)?,
+        Codec::Lcm { table_bits } => lcm::decompress(data, raw_len, table_bits)?,
     };
     if out.len() != raw_len {
         return Err(Error::corrupt(format!("block decoded to {} bytes, expected {raw_len}", out.len())));
@@ -262,8 +264,8 @@ mod tests {
     #[cfg_attr(miri, ignore = "megabytes of data; no unsafe code (zstd:: and codec::filter:: run under Miri)")]
     fn lcm_blocks_still_decode() {
         let t = text(200_000);
-        let tb = cm::table_bits_for(t.len());
-        let c = cm::compress(&t, tb);
+        let tb = lcm::table_bits_for(t.len());
+        let c = lcm::compress(&t, tb);
         assert_eq!(
             decode_block(Codec::Lcm { table_bits: tb }, Filter::None, &c, t.len(), &[t.len() as u32]).unwrap(),
             t

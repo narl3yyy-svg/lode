@@ -23,6 +23,7 @@ mod logo;
 mod placement;
 #[cfg(feature = "screenshot")]
 mod png;
+mod portal;
 mod theme;
 mod wizard;
 

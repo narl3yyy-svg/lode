@@ -17,4 +17,4 @@ set -eu
 cd "$(dirname "$0")/.."
 cargo +nightly miri test -p lode-core --lib -- \
     bytes:: catalog:: codec:: crypto:: blake3:: format:: zeroize:: zstd:: \
-    --skip codec::cm:: --skip zstd::encode::
+    --skip codec::legacy::lcm:: --skip zstd::encode::

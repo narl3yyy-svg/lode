@@ -10,12 +10,12 @@ fn main() {
         let c = lode::zstd::compress(&data, &lode::zstd::Params::level(level));
         println!("zstd-{level:<2}  {:>10}  {:.2}s", c.len(), t.elapsed().as_secs_f64());
     }
-    let tb = lode::codec::cm::table_bits_for(data.len());
+    let tb = lode::codec::legacy::lcm::table_bits_for(data.len());
     let t = Instant::now();
-    let c = lode::codec::cm::compress(&data, tb);
+    let c = lode::codec::legacy::lcm::compress(&data, tb);
     let ct = t.elapsed().as_secs_f64();
     let t = Instant::now();
-    let d = lode::codec::cm::decompress(&c, data.len(), tb).unwrap();
+    let d = lode::codec::legacy::lcm::decompress(&c, data.len(), tb).unwrap();
     assert_eq!(d, data);
     println!(
         "lcm      {:>10}  {:.2}s  (decode {:.2}s, {:.2} MB/s)",

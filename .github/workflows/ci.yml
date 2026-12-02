@@ -22,6 +22,8 @@ jobs:
         run: cargo fmt --all --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy (LCM encoder for fuzzing and benchmarks)
+        run: cargo clippy -p lode-core --all-targets --features lcm-encoder -- -D warnings
       - name: Clippy (screenshot test hook)
         run: cargo clippy -p lode-gui --features screenshot -- -D warnings
       - name: Test

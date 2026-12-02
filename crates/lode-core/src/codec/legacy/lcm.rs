@@ -3,8 +3,9 @@
 //! Lode 0.1–0.5 used it in their "smallest" mode for text-like data, where it
 //! beats LZ compressors by a wide margin. It is symmetric: decompression costs
 //! the same as compression (roughly 1–3 MB/s per core). Lode no longer writes
-//! LCM blocks, but every release reads them; the compressor is kept so the
-//! decoder stays tested against it.
+//! LCM blocks, but every release reads them. The compressor is compiled only
+//! for tests and with the `lcm-encoder` feature (fuzzing, benchmarks), so the
+//! decoder stays tested against it while the library cannot write LCM.
 //!
 //! # How it works
 //!
@@ -47,6 +48,7 @@ const MAX_TB: u32 = 22;
 const MIN_TB: u32 = 12;
 
 /// Choose table size (log2 entries per model) for an input of `len` bytes.
+#[cfg(any(test, feature = "lcm-encoder"))]
 pub fn table_bits_for(len: usize) -> u32 {
     let lg = usize::BITS - len.max(1).leading_zeros(); // ceil-ish log2
     lg.saturating_sub(3).clamp(MIN_TB, MAX_TB)
@@ -455,12 +457,14 @@ impl Model {
 // ---------------------------------------------------------------------------
 // Arithmetic coder
 
+#[cfg(any(test, feature = "lcm-encoder"))]
 struct Encoder {
     x1: u32,
     x2: u32,
     out: Vec<u8>,
 }
 
+#[cfg(any(test, feature = "lcm-encoder"))]
 impl Encoder {
     #[inline]
     fn encode(&mut self, y: u32, p: u32) {
@@ -527,6 +531,7 @@ impl<'a> Decoder<'a> {
     }
 }
 
+#[cfg(any(test, feature = "lcm-encoder"))]
 /// Compress `data` with table parameter `tb` (see [`table_bits_for`]).
 pub fn compress(data: &[u8], tb: u32) -> Vec<u8> {
     let tb = tb.clamp(MIN_TB, MAX_TB);

@@ -110,9 +110,10 @@ light theme that follows your system:
   and **Convert to .lode** to add recovery data, deduplication and verification. A converted
   password-protected archive keeps the same password. Extraction uses the same protections
   as `.lode` archives (no `../` or absolute paths, never writing through symlinks).
-* **Lode's own file dialogs** for adding files, saving and extracting, in the same look as the
-  rest of the app, with your Desktop/Documents/Downloads folders and drives in the sidebar, and
-  a **New folder** button when choosing where to extract or save.
+* **Your desktop's own file dialogs** (KDE's on Plasma, GNOME's on GNOME, through the XDG
+  desktop portal) for adding files, saving and extracting. Where no portal runs, Lode's own
+  dialogs take over, in the same look as the rest of the app, with your Desktop/Documents/
+  Downloads folders and drives in the sidebar and a **New folder** button.
 * **Browse archives** like folders, search them, open a file with a double-click, extract
   everything or just a selection, switch between saved versions, remove old ones and free their
   space (**Manage versions…**), change the passwords and keys of an encrypted archive
@@ -453,7 +454,6 @@ with a migration path. See [CHANGELOG.md](CHANGELOG.md).
 
 * **Lossless JPEG recompression** (DCT-domain re-encoding, ~20 % smaller, bit-exact)
 * **Deflate recompression** for PNG/zip/gzip/PDF streams (*precomp*-style)
-* Create zip and tar archives (reading them works since 0.3)
 * Nautilus (GNOME Files) right-click integration
 * Desktop app: mount from the browser
 * Faster compression: SIMD match finding in Lode's zstd encoder

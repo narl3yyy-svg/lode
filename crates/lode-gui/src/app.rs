@@ -382,7 +382,12 @@ fn open_with_default_app(p: &Path) {
 
 /// An open file dialog and what to do with its result.
 struct Dialog {
-    fd: FileDialog,
+    /// The desktop's dialog (XDG portal), while it is open.
+    portal: Option<std::sync::mpsc::Receiver<crate::portal::Answer>>,
+    /// Lode's own dialog: when no portal answers.
+    fd: Option<FileDialog>,
+    /// To open Lode's own dialog if the portal fails.
+    spec: (DialogKind, String, Option<PathBuf>),
     on_pick: Box<dyn FnOnce(Vec<PathBuf>) -> Option<Picked>>,
 }
 
@@ -862,15 +867,65 @@ impl LodeApp {
         start: Option<PathBuf>,
         on_pick: impl FnOnce(Vec<PathBuf>) -> Option<Picked> + 'static,
     ) {
-        if self.dialog.is_none() {
-            self.dialog =
-                Some(Dialog { fd: FileDialog::new(kind, title, start.as_deref()), on_pick: Box::new(on_pick) });
+        if self.dialog.is_some() {
+            return;
         }
+        // The desktop's own dialog when a portal runs; the screenshot tests
+        // draw Lode's own.
+        let use_portal = !cfg!(feature = "screenshot") && crate::portal::available();
+        let (portal, fd) = if use_portal {
+            (Some(crate::portal::choose(kind.clone(), title, start.as_deref())), None)
+        } else {
+            (None, Some(FileDialog::new(kind.clone(), title, start.as_deref())))
+        };
+        self.dialog = Some(Dialog { portal, fd, spec: (kind, title.to_string(), start), on_pick: Box::new(on_pick) });
     }
 
     fn dialog_ui(&mut self, ctx: &egui::Context) {
         let Some(d) = &mut self.dialog else { return };
-        match d.fd.show(ctx) {
+        if let Some(rx) = &d.portal {
+            use crate::portal::Answer;
+            let outcome = match rx.try_recv() {
+                Ok(Answer::Picked(paths)) => DialogOutcome::Picked(paths),
+                Ok(Answer::Cancelled) => DialogOutcome::Cancel,
+                Ok(Answer::Unavailable(why)) => {
+                    eprintln!("lode-gui: the desktop's file dialog failed ({why}); using Lode's own");
+                    let (kind, title, start) = d.spec.clone();
+                    d.portal = None;
+                    d.fd = Some(FileDialog::new(kind, &title, start.as_deref()));
+                    DialogOutcome::Open
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    // No usable portal: Lode's own dialog instead.
+                    let (kind, title, start) = d.spec.clone();
+                    d.portal = None;
+                    d.fd = Some(FileDialog::new(kind, &title, start.as_deref()));
+                    DialogOutcome::Open
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    // Keep the app quiet behind the desktop's dialog.
+                    egui::Modal::new(egui::Id::unique("portal-wait")).frame(theme::modal_frame(ctx)).show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(format!("{} — choose in the window that opened.", d.spec.1));
+                        });
+                    });
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                    DialogOutcome::Open
+                }
+            };
+            if !matches!(outcome, DialogOutcome::Open) {
+                self.finish_dialog(ctx, outcome);
+            }
+            return;
+        }
+        let Some(fd) = &mut d.fd else { return };
+        let outcome = fd.show(ctx);
+        self.finish_dialog(ctx, outcome);
+    }
+
+    fn finish_dialog(&mut self, ctx: &egui::Context, outcome: DialogOutcome) {
+        match outcome {
             DialogOutcome::Open => {}
             DialogOutcome::Cancel => {
                 self.dialog = None;
@@ -1089,8 +1144,8 @@ impl LodeApp {
                     self.open_dialog(DialogKind::Folder { action: "Extract here" }, "Extract to", None, |v| {
                         v.into_iter().next().map(Picked::ExtractToFor)
                     });
-                    if let Some(d) = &mut self.dialog {
-                        d.fd.start_new_folder("Game backups".into());
+                    if let Some(fd) = self.dialog.as_mut().and_then(|d| d.fd.as_mut()) {
+                        fd.start_new_folder("Game backups".into());
                     }
                 }
                 s @ ("result" | "result:compact" | "result:fail") => {

@@ -2,7 +2,7 @@
 //! with every table size, plus exact round trips.
 #![no_main]
 use libfuzzer_sys::fuzz_target;
-use lode::codec::cm;
+use lode::codec::legacy::lcm as cm;
 
 fuzz_target!(|data: &[u8]| {
     if data.len() < 3 {

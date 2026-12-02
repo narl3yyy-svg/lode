@@ -19,5 +19,14 @@ name = "lode"
 
 [dependencies]
 
+[features]
+# The LCM compressor (codec 2), which Lode no longer writes: only for fuzzing
+# and benchmarks. Reading LCM needs no feature.
+lcm-encoder = []
+
+[[example]]
+name = "codecbench"
+required-features = ["lcm-encoder"]
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(lode_ctgrind)"] }

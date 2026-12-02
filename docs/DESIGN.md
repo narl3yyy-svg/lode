@@ -96,7 +96,9 @@ readers support every codec of format v1.
 ### LCM, the context-mixing compressor
 
 Lode no longer writes LCM blocks (see above), but reads them, so it stays part of the
-format and is specified in FORMAT.md, appendix A.
+format and is specified in FORMAT.md, appendix A. Its decoder lives apart from the current
+codecs, in `codec::legacy::lcm`; the compressor is compiled only for tests and with the
+`lcm-encoder` feature (fuzzing, benchmarks), so the library cannot write LCM.
 
 LCM predicts one bit at a time from ten context models plus a long-range match model:
 
@@ -219,6 +221,18 @@ with magic-number detection, and two KDE service menus that share one *Lode* sub
 writes and removes them itself, so the wizard, Settings, `install.sh` and `uninstall.sh` all use
 one implementation (`lode-gui integrate …`). Service menus point at the absolute path of the
 running binary, and `install.sh` re-points them after installing.
+
+File dialogs go through the XDG desktop portal (`org.freedesktop.portal.FileChooser`), so
+people get their desktop's dialog with its bookmarks and network places, and a sandboxed build
+(Flatpak) gets file access through it. The D-Bus client is `zbus`, already in the build for
+accessibility, so this adds no crates. Lode's own dialog stays as the fallback when no portal
+answers (or with `LODE_FILE_DIALOG=own`).
+
+The app keeps two small home-grown pieces where a crate would cost more than it saves: the
+settings files are a TOML subset read and written by `kv.rs` (about 250 lines; any TOML reader
+can read them), and `png.rs` (about 160 lines) writes the PNGs of the screenshot developer
+feature. Replacing them would add serde, a TOML parser and an image crate to the vendored
+source bundle for code that rarely changes.
 
 The installer records every package it adds (including automatic dependencies, by diffing the
 package list before and after) and whether it installed Rust. `uninstall.sh` removes exactly

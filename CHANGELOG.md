@@ -58,6 +58,11 @@ number, documented in [docs/FORMAT.md](docs/FORMAT.md).
   `recovery::ppm`, `reader::root_hash`, `reader::Archive::credentials`,
   `ssh::parse_private_ed25519`, `ssh::SshPublic::ed25519`.
 
+### Changed (desktop app)
+- File dialogs are now your desktop's own (KDE, GNOME…), through the XDG desktop portal.
+  Lode's own dialogs remain the fallback when no portal runs (`LODE_FILE_DIALOG=own` forces
+  them). No new dependency: the D-Bus client was already in the app.
+
 ### Documentation
 - FORMAT.md, corrected and completed where writing that reader showed gaps: a hard link's
   target may come after the link (the text said "earlier"); what a valid trailer is and
@@ -88,6 +93,9 @@ number, documented in [docs/FORMAT.md](docs/FORMAT.md).
   FUSE code needs none), every remaining one documented, enforced by
   `unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks`. The desktop app
   forbids `unsafe`.
+- Library: the LCM decoder moved to `codec::legacy::lcm` (it was `codec::cm`); its
+  compressor is compiled only with the new `lcm-encoder` feature, since Lode no longer writes
+  LCM. The roadmap no longer lists creating zip and tar archives: Lode converts to `.lode`.
 - Library: `crypto::ct` (constant-time helpers). `aes::Aes::gcm_open` takes the
   associated data.
 

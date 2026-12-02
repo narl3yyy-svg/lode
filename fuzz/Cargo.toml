@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-lode-core = { path = "../crates/lode-core" }
+lode-core = { path = "../crates/lode-core", features = ["lcm-encoder"] }
 
 # Reference implementations for the differential crypto targets. Only the
 # fuzzer uses them; lode-core and lode-cli have no dependencies.
