@@ -35,7 +35,7 @@ modules:
       # The desktop app, and the command line without `lode mount` (FUSE is
       # not available inside the sandbox).
       - cargo build --release --offline --locked -p lode-gui
-      - cargo build --release --offline --locked -p lode-cli --no-default-features
+      - cargo build --release --offline --locked -p lode-archive-cli --no-default-features
       - install -Dm755 target/release/lode-gui /app/bin/lode-gui
       - install -Dm755 target/release/lode /app/bin/lode
       - install -Dm644 assets/lode.svg /app/share/icons/hicolor/scalable/apps/io.github.narl3yyy_svg.Lode.svg
