@@ -46,7 +46,7 @@ Content: OK (15 records, 13140 entries, 93.0 MiB verified)
 | 🛟 **Self-healing** | Interleaved Reed–Solomon recovery data (3 % by default) rebuilds damaged sectors, torn writes and bit rot in place with `lode repair`. Shard-level hashes find damage exactly. |
 | 🔐 **Encryption** | XChaCha20-Poly1305 for every record, Argon2id for passwords, **SSH ed25519 keys** or X25519 public keys for write-only backup servers. File names, sizes and structure are encrypted too. Tampering is detected, never silently ignored. |
 | 🐧 **Complete Linux metadata** | Permissions incl. setuid/sticky, owners (by name and id), nanosecond timestamps, symlinks, hard links, sparse files, device nodes, FIFOs, xattrs, **POSIX ACLs**, **SELinux labels** and **file capabilities**, by default. |
-| 🗂️ **Generations & snapshots** | Append to an archive, or take incremental `--snapshot` backups. Unchanged files are not even re-read. Every earlier generation stays restorable. |
+| 🗂️ **Generations & snapshots** | Append to an archive, or take incremental `--snapshot` backups. Unchanged files are not even re-read. Every earlier generation stays restorable until you `prune` it (by number, or with `--keep-daily`/`--keep-weekly`/… rules); `compact` then frees its space. |
 | 📂 **Mount it** | `lode mount backup.lode ~/mnt`: browse, grep and copy straight out of the archive with FUSE. |
 | 🩺 **Survives the worst** | When damage exceeds the recovery data, `lode salvage` scans for self-describing records and rescues every intact file, even with the index, trailer and header destroyed. |
 | 🛡️ **Safe by construction** | Written in Rust. Extraction uses `openat(O_NOFOLLOW)` path walking: no zip-slip, no symlink escapes. Hostile archives are fuzzed against: they produce errors, never crashes. |
@@ -114,8 +114,8 @@ light theme that follows your system:
   rest of the app, with your Desktop/Documents/Downloads folders and drives in the sidebar, and
   a **New folder** button when choosing where to extract or save.
 * **Browse archives** like folders, search them, open a file with a double-click, extract
-  everything or just a selection, switch between saved versions, and **Verify** or **Repair**
-  with one click.
+  everything or just a selection, switch between saved versions, remove old ones and free their
+  space (**Manage versions…**), and **Verify** or **Repair** with one click.
 * **Right-click menu in Dolphin.** A **Lode** submenu offers
   *Compress here (.lode)*, *Compress with password…* and *Compress to…* on any files, and
   *Extract here*, *Extract to…*, *Open with Lode* and *Verify archive* on `.lode` files, and
@@ -275,6 +275,7 @@ lode c home.lode ~/
 lode a --snapshot home.lode ~/        # tomorrow
 lode l -g 1 home.lode                 # what it looked like on day one
 lode x -g 1 home.lode -C /tmp/old
+lode prune --keep-daily 7 --keep-weekly 4 --keep-monthly 12 --compact home.lode
 
 # Browse without extracting
 lode mount home.lode ~/mnt            # Ctrl-C to unmount
@@ -297,6 +298,8 @@ Run `lode help <command>` for all options.
 | `extract` | `x` | Extract all or selected paths/globs |
 | `list` | `l`, `ls` | List contents (`-l` for details, `-g N` for a generation) |
 | `append` | `a` | Add a generation; `--snapshot` for backups |
+| `prune` | | Remove generations (`-g N`, or `--keep-last/daily/weekly/monthly/yearly`); `--dry-run` shows what would go |
+| `compact` | | Rewrite the archive with only the data its generations use (verified before it replaces the old file) |
 | `info` | `i` | Statistics, codecs, encryption, generations, root hash |
 | `verify` | `t` | Full integrity check (`--physical` for a keyless fast check) |
 | `repair` | | Rebuild damaged data from the recovery records |
@@ -425,7 +428,6 @@ with a migration path. See [CHANGELOG.md](CHANGELOG.md).
 * Create zip and tar archives (reading them works since 0.3)
 * Nautilus (GNOME Files) right-click integration
 * Desktop app: mount from the browser
-* Prune old generations and compact archives
 * Faster compression: SIMD match finding in Lode's zstd encoder
 
 ## Contributing

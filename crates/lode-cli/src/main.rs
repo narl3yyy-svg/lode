@@ -44,6 +44,8 @@ enum Cmd {
     Extract(ExtractArgs),
     List(ListArgs),
     Append(AppendArgs),
+    Prune(PruneArgs),
+    Compact(CompactArgs),
     Info(InfoArgs),
     Verify(VerifyArgs),
     Repair(RepairArgs),
@@ -91,6 +93,19 @@ struct AppendArgs {
     snapshot: bool,
     rehash: bool,
     write: WriteArgs,
+    keys: KeyArgs,
+}
+
+struct PruneArgs {
+    archive: PathBuf,
+    retention: lode::prune::Retention,
+    dry_run: bool,
+    compact: bool,
+    keys: KeyArgs,
+}
+
+struct CompactArgs {
+    archive: PathBuf,
     keys: KeyArgs,
 }
 
@@ -289,6 +304,34 @@ fn commands() -> Vec<Command> {
                 v.extend(key_options());
                 v
             }),
+        },
+        Command {
+            name: "prune",
+            aliases: &[],
+            about: "Remove old generations: those given with -g, or all that no --keep rule keeps. Run \
+                    `lode compact` afterwards (or add --compact) to free the space and delete their data.",
+            positionals: vec![pos("archive", true, false, "The archive")],
+            options: with(
+                vec![
+                    opt(Some('g'), "generation", "N", "Remove generation N (repeatable)"),
+                    opt(None, "keep-last", "N", "Keep the newest N generations"),
+                    opt(None, "keep-daily", "N", "Keep the newest generation of each of the last N days with one"),
+                    opt(None, "keep-weekly", "N", "Likewise for the last N weeks (ISO weeks)"),
+                    opt(None, "keep-monthly", "N", "Likewise for the last N months"),
+                    opt(None, "keep-yearly", "N", "Likewise for the last N years"),
+                    flag(Some('n'), "dry-run", "Only show what would be removed"),
+                    flag(None, "compact", "Compact the archive afterwards"),
+                ],
+                key_options(),
+            ),
+        },
+        Command {
+            name: "compact",
+            aliases: &[],
+            about: "Rewrite the archive with only the data its generations use, freeing the space of removed \
+                    generations. The new archive is verified before it replaces the old one.",
+            positionals: vec![pos("archive", true, false, "The archive")],
+            options: with(vec![], key_options()),
         },
         Command {
             name: "info",
@@ -536,6 +579,28 @@ fn parse_cli() -> Result<Option<(bool, Cmd)>> {
             write: write_args(&m)?,
             keys: key_args(&m),
         }),
+        "prune" => {
+            let remove = m
+                .values("generation")
+                .iter()
+                .map(|v| v.parse().map_err(|_| anyhow!("invalid value '{v}' for --generation")))
+                .collect::<Result<Vec<u64>>>()?;
+            Cmd::Prune(PruneArgs {
+                archive: path(&m, "archive"),
+                retention: lode::prune::Retention {
+                    keep_last: number(&m, "keep-last", 0)?,
+                    keep_daily: number(&m, "keep-daily", 0)?,
+                    keep_weekly: number(&m, "keep-weekly", 0)?,
+                    keep_monthly: number(&m, "keep-monthly", 0)?,
+                    keep_yearly: number(&m, "keep-yearly", 0)?,
+                    remove,
+                },
+                dry_run: m.flag("dry-run"),
+                compact: m.flag("compact"),
+                keys: key_args(&m),
+            })
+        }
+        "compact" => Cmd::Compact(CompactArgs { archive: path(&m, "archive"), keys: key_args(&m) }),
         "info" => Cmd::Info(InfoArgs { archive: path(&m, "archive"), keys: key_args(&m) }),
         "verify" => {
             Cmd::Verify(VerifyArgs { archive: path(&m, "archive"), physical: m.flag("physical"), keys: key_args(&m) })
@@ -804,6 +869,81 @@ fn cmd_append(a: AppendArgs, quiet: bool, cancel: Arc<AtomicBool>) -> Result<()>
     }
     let s = result?;
     print_summary(&s, quiet, &format!("Generation {}:", s.generation));
+    Ok(())
+}
+
+fn cmd_prune(a: PruneArgs, quiet: bool, cancel: Arc<AtomicBool>) -> Result<()> {
+    let creds = credentials(&a.archive, &a.keys)?;
+    let opts = WriteOptions { cancel: Some(Arc::clone(&cancel)), ..Default::default() };
+    let gens = lode::reader::Archive::open(&a.archive, &creds)?.index().generations.clone();
+    let s = lode::prune::prune(&a.archive, &creds, &a.retention, &opts, a.dry_run)?;
+    if !quiet || a.dry_run {
+        let mut sorted = gens;
+        sorted.sort_by_key(|g| g.number);
+        for g in &sorted {
+            let what = if s.removed.contains(&g.number) {
+                if a.dry_run {
+                    "would remove"
+                } else {
+                    "removed"
+                }
+            } else if s.rewritten.contains(&g.number) {
+                "keep (stored in full)"
+            } else {
+                "keep"
+            };
+            println!("  #{:<4} {}  {:<22} {}", g.number, ui::local_time(g.created), what, g.label);
+        }
+    }
+    if s.removed.is_empty() {
+        if !quiet {
+            println!("Nothing to remove.");
+        }
+        return Ok(());
+    }
+    if a.dry_run {
+        println!(
+            "Would remove {} generation(s); `lode compact` would then free about {}.",
+            s.removed.len(),
+            human(s.reclaimable_bytes)
+        );
+        return Ok(());
+    }
+    if a.compact {
+        return cmd_compact(&a.archive, &a.keys, quiet, cancel);
+    }
+    if !quiet {
+        println!(
+            "Removed {} generation(s). Their data is still in the file: run `lode compact {}` to free about {} and \
+             delete it.",
+            s.removed.len(),
+            a.archive.display(),
+            human(s.reclaimable_bytes)
+        );
+    }
+    Ok(())
+}
+
+fn cmd_compact(archive: &Path, keys: &KeyArgs, quiet: bool, cancel: Arc<AtomicBool>) -> Result<()> {
+    let creds = credentials(archive, keys)?;
+    let progress = Arc::new(Progress::default());
+    let opts = WriteOptions { cancel: Some(cancel), progress: Some(Arc::clone(&progress)), ..Default::default() };
+    let meter = (!quiet && io::stderr().is_terminal()).then(|| Meter::start(Arc::clone(&progress), "Compacting"));
+    let result = lode::prune::compact(archive, &creds, &opts);
+    if let Some(m) = meter {
+        m.stop();
+    }
+    let s = result?;
+    if !quiet {
+        println!(
+            "Compacted: {} -> {} ({} records copied, {} rebuilt, {} removed). Verified.",
+            human(s.bytes_before),
+            human(s.bytes_after),
+            s.records_copied,
+            s.records_rebuilt,
+            s.records_dropped
+        );
+    }
     Ok(())
 }
 
@@ -1335,6 +1475,8 @@ fn main() -> ExitCode {
         Cmd::Append(a) => cmd_append(a, quiet, cancel).map(|_| ExitCode::SUCCESS),
         Cmd::Extract(a) => cmd_extract(a, quiet, cancel).map(|_| ExitCode::SUCCESS),
         Cmd::List(a) => cmd_list(a).map(|_| ExitCode::SUCCESS),
+        Cmd::Prune(a) => cmd_prune(a, quiet, cancel).map(|_| ExitCode::SUCCESS),
+        Cmd::Compact(a) => cmd_compact(&a.archive, &a.keys, quiet, cancel).map(|_| ExitCode::SUCCESS),
         Cmd::Info(a) => cmd_info(a).map(|_| ExitCode::SUCCESS),
         Cmd::Verify(a) => cmd_verify(a, quiet),
         Cmd::Repair(a) => cmd_repair(a),

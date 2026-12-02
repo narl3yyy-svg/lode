@@ -28,6 +28,7 @@ pub mod extract;
 pub mod foreign;
 pub mod format;
 pub mod par;
+pub mod prune;
 pub mod reader;
 pub mod recovery;
 pub mod rs;

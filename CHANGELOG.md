@@ -20,6 +20,19 @@ number, documented in [docs/FORMAT.md](docs/FORMAT.md).
   RustCrypto crates. The fuzzer and timing tests run every night. Lode itself still has
   no dependencies. See SECURITY.md.
 
+### Added
+- `lode prune` removes generations: by number (`-g N`, repeatable) or with retention rules
+  (`--keep-last`, `--keep-daily`, `--keep-weekly`, `--keep-monthly`, `--keep-yearly`, which
+  count independently, as in restic). `--dry-run` shows what would be removed. Kept
+  generations show exactly what they showed before.
+- `lode compact` rewrites an archive with only the data its generations use, so removed
+  generations free their space and leave nothing behind. It keeps the archive id, key slots
+  and recovery setting, and checks the new archive in full before it replaces the old one.
+  `lode prune --compact` does both.
+- Desktop app: **Manage versions…** next to the version switcher removes versions and frees
+  their space, or compacts.
+- Library: `prune::{plan, prune, compact}`, `recovery::ppm`, `reader::Archive::credentials`.
+
 ### Fixed
 - `lode repair` could make damage permanent. When the damage also hit the same part of
   both copies of the recovery table, the data it describes could not be checked, yet

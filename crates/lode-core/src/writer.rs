@@ -223,8 +223,24 @@ pub struct Summary {
 // ---------------------------------------------------------------------------
 
 enum Job {
-    Data { seq: u64, class: Class, raw: Vec<u8>, chunks: Vec<(ChunkId, u32)> },
-    Meta { seq: u64, rtype: RecordType, raw: Vec<u8> },
+    Data {
+        seq: u64,
+        class: Class,
+        raw: Vec<u8>,
+        chunks: Vec<(ChunkId, u32)>,
+    },
+    Meta {
+        seq: u64,
+        rtype: RecordType,
+        raw: Vec<u8>,
+    },
+    /// An existing record, written unchanged (compaction).
+    Raw {
+        seq: u64,
+        rtype: RecordType,
+        bytes: Vec<u8>,
+        data: Option<(u64, u8, u8)>,
+    },
 }
 
 struct WriteMsg {
@@ -246,7 +262,7 @@ struct WriterOut {
     records: Vec<RecordInfo>,
 }
 
-struct Engine {
+pub(crate) struct Engine {
     keys: Arc<Keys>,
     archive_id: [u8; 16],
     chunker: Chunker,
@@ -275,7 +291,7 @@ const CATALOG_FLUSH_BYTES: usize = 4 << 20;
 
 impl Engine {
     #[allow(clippy::too_many_arguments)]
-    fn start(
+    pub(crate) fn start(
         sink: Box<dyn Write + Send>,
         offset: u64,
         keys: Arc<Keys>,
@@ -380,11 +396,38 @@ impl Engine {
         Err(first.unwrap_or_else(|| Error::Io(io::Error::other("archive pipeline stopped"))))
     }
 
-    fn check_cancel(&self) -> Result<()> {
+    pub(crate) fn check_cancel(&self) -> Result<()> {
         if let Some(c) = &self.cancel {
             if c.load(Ordering::Relaxed) {
                 return Err(Error::Cancelled);
             }
+        }
+        Ok(())
+    }
+
+    /// Copy an existing record unchanged, keeping its sequence number. Its
+    /// encryption binds the archive id and the record header (type, sequence
+    /// number, length), not the offset, so it stays valid in a new file.
+    pub(crate) fn copy_record(&mut self, info: &RecordInfo, bytes: Vec<u8>) -> Result<()> {
+        let data = info.data.as_ref().map(|d| {
+            self.chunk_tables.insert(info.seq, d.chunks.clone());
+            (d.raw_len, d.codec, d.filter)
+        });
+        self.send(Job::Raw { seq: info.seq, rtype: info.rtype, bytes, data })
+    }
+
+    /// Write a catalog of generation `generation`; returns its sequence number.
+    pub(crate) fn write_catalog(&mut self, generation: u64, entries: &[Entry]) -> Result<u64> {
+        let raw = encode_catalog(generation, entries);
+        let seq = self.seq();
+        self.send(Job::Meta { seq, rtype: RecordType::Catalog, raw })?;
+        Ok(seq)
+    }
+
+    /// Seal every open block.
+    pub(crate) fn seal_all(&mut self) -> Result<()> {
+        for c in Class::ALL {
+            self.seal(c)?;
         }
         Ok(())
     }
@@ -400,7 +443,7 @@ impl Engine {
         Ok(())
     }
 
-    fn emit_chunk(&mut self, data: &[u8], class: Class) -> Result<ChunkRef> {
+    pub(crate) fn emit_chunk(&mut self, data: &[u8], class: Class) -> Result<ChunkRef> {
         let len = data.len() as u32;
         let id = self.keys.chunk_id(data);
         if let Some(r) = self.dedup.get(&id) {
@@ -636,11 +679,12 @@ impl Engine {
 
     /// Seal everything, wait for the pipeline, then write index, header copy
     /// and trailer.
-    fn finish(
+    /// `new_generation` is `Some((snapshot, label))` to record this run as a
+    /// generation; prune and compact write the generations themselves.
+    pub(crate) fn finish(
         mut self,
         mut index: Index,
-        replace: bool,
-        label: &str,
+        new_generation: Option<(bool, &str)>,
         header_bytes: &[u8],
     ) -> Result<(Box<dyn Write + Send>, Trailer, Summary)> {
         for c in Class::ALL {
@@ -685,13 +729,15 @@ impl Engine {
         index.records.sort_by_key(|r| r.offset);
         let created =
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-        index.generations.push(Generation {
-            number: self.generation,
-            replace,
-            created,
-            label: label.to_string(),
-            catalogs: std::mem::take(&mut self.catalogs),
-        });
+        if let Some((replace, label)) = new_generation {
+            index.generations.push(Generation {
+                number: self.generation,
+                replace,
+                created,
+                label: label.to_string(),
+                catalogs: std::mem::take(&mut self.catalogs),
+            });
+        }
         let index_seq = self.seq();
         index.next_seq = self.next_seq;
 
@@ -752,6 +798,7 @@ fn worker(
                 let bytes = build_record(rtype, seq, &body, &keys, &archive_id)?;
                 WriteMsg { seq, rtype, bytes, data: None }
             }
+            Job::Raw { seq, rtype, bytes, data } => WriteMsg { seq, rtype, bytes, data },
         };
         if tx.send(msg).is_err() {
             return Ok(()); // writer stopped; it reports the error
@@ -818,7 +865,7 @@ fn validate(opts: &WriteOptions) -> Result<()> {
     Ok(())
 }
 
-fn stage(opts: &WriteOptions, s: Stage, total: u64) {
+pub(crate) fn stage(opts: &WriteOptions, s: Stage, total: u64) {
     if let Some(p) = &opts.progress {
         p.set_stage(s, total);
     }
@@ -901,7 +948,7 @@ pub fn create(
             engine.summary.warnings = warnings;
             engine.add_items(&items)?;
             let (mut sink, _trailer, mut summary) =
-                engine.finish(Index::default(), false, &opts.label, &header_bytes)?;
+                engine.finish(Index::default(), Some((false, &opts.label)), &header_bytes)?;
             sink.flush()?;
             summary.data_key = data_key;
             Ok(summary)
@@ -932,7 +979,8 @@ pub fn create(
             );
             engine.summary.warnings = warnings;
             engine.add_items(&items)?;
-            let (sink, trailer, mut summary) = engine.finish(Index::default(), false, &opts.label, &header_bytes)?;
+            let (sink, trailer, mut summary) =
+                engine.finish(Index::default(), Some((false, &opts.label)), &header_bytes)?;
             drop(sink);
             if opts.recovery_ppm > 0 {
                 let t = protect(&mut file, &trailer, opts)?;
@@ -1019,7 +1067,7 @@ pub fn append(
     );
     engine.summary.warnings = warnings;
     engine.add_items(&items)?;
-    let (sink, new_trailer, mut summary) = engine.finish(index, snapshot, &opts.label, &header_bytes)?;
+    let (sink, new_trailer, mut summary) = engine.finish(index, Some((snapshot, &opts.label)), &header_bytes)?;
     drop(sink);
     stage(opts, Stage::Saving, 0);
     file.sync_data()?;
@@ -1033,7 +1081,7 @@ pub fn append(
     Ok(summary)
 }
 
-fn lock_exclusive(f: &File) -> io::Result<()> {
+pub(crate) fn lock_exclusive(f: &File) -> io::Result<()> {
     use std::os::fd::AsFd;
     if !sys::try_lock_exclusive(f.as_fd())? {
         return Err(io::Error::other("archive is being modified by another process"));

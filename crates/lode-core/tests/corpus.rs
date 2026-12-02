@@ -690,6 +690,40 @@ fn both_recovery_headers_damaged() {
     assert!(fs::read(&p).unwrap() == orig, "repair did not restore the original bytes");
 }
 
+/// Prune and compact work on archives written by earlier releases, and every
+/// remaining generation still extracts exactly as recorded.
+#[test]
+fn old_archives_prune_and_compact() {
+    use lode::prune::{compact, prune, Retention};
+    let opts = WriteOptions::default();
+    // Unencrypted, two generations: remove the first, then compact.
+    let dir = lode::tmp::tempdir().unwrap();
+    let p = dir.path().join("generations.lode");
+    fs::copy(corpus().join("generations.lode"), &p).unwrap();
+    let r = Retention { remove: vec![1], ..Default::default() };
+    let s = prune(&p, &[], &r, &opts, false).unwrap();
+    assert_eq!((s.kept, s.removed), (vec![2], vec![1]));
+    let before = fs::metadata(&p).unwrap().len();
+    let c = compact(&p, &[], &opts).unwrap();
+    assert!(c.bytes_after < before, "{c:?}");
+    // Encrypted: compact keeps the key slots, so the same password opens it.
+    let q = dir.path().join("password.lode");
+    fs::copy(corpus().join("password.lode"), &q).unwrap();
+    compact(&q, &[pw()], &opts).unwrap();
+    assert!(Archive::open(&q, &[]).is_err(), "still encrypted");
+
+    for (path, name, creds, g, n) in [(&p, "generations", vec![], 2, 1), (&q, "password", vec![pw()], 1, 1)] {
+        let a = Arc::new(Archive::open(path, &creds).unwrap());
+        assert_eq!(a.index().generations.len(), n);
+        assert!(lode::verify::verify(&a, None).unwrap().ok());
+        assert!(lode::recovery::check(&fs::File::open(path).unwrap(), false).unwrap().clean());
+        let want = fs::read_to_string(corpus().join(format!("{name}.g{g}.manifest"))).unwrap();
+        let out = lode::tmp::tempdir().unwrap();
+        extract_view(&a, Some(g), out.path());
+        compare(name, g, &want, &manifest(out.path()), xattrs_supported(out.path()));
+    }
+}
+
 /// Frames from the reference zstd decode to exactly the original data.
 #[test]
 fn reference_zstd_frames_decode() {

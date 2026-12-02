@@ -15,6 +15,8 @@ use lode::reader::Archive;
 use lode::writer::{Output, Progress, Stage, Summary, WriteOptions};
 use lode::zeroize::Zeroizing;
 
+use crate::theme::human;
+
 /// An archive in another format (zip, 7z, tar, ...), read with libarchive.
 pub struct ForeignInfo {
     pub format: String,
@@ -51,6 +53,11 @@ pub enum Outcome {
         ok: bool,
     },
     Opened(Box<Opened>),
+    /// Versions were removed or the archive was compacted; it is reopened.
+    Rewritten {
+        opened: Box<Opened>,
+        message: String,
+    },
     /// The archive (another format) needs a password to be read.
     NeedPassword(PathBuf),
     /// Extraction stopped because a file exists; the user may retry.
@@ -347,6 +354,58 @@ pub fn repair(ctx: &egui::Context, path: PathBuf) -> Job {
         }
     })
     .waiting("Checking every part of the archive…")
+}
+
+/// Remove the versions `remove` (if any) and, with `compact`, rewrite the
+/// archive without the data no version uses. The archive is reopened with the
+/// same credentials afterwards.
+pub fn maintain(ctx: &egui::Context, archive: &Archive, remove: Vec<u64>, compact: bool) -> Job {
+    let path = archive.path().to_path_buf();
+    let creds = archive.credentials();
+    let title = match (remove.len(), compact) {
+        (0, _) => format!("Compacting {}", file_name(&path)),
+        (1, _) => format!("Removing a version of {}", file_name(&path)),
+        (n, _) => format!("Removing {n} versions of {}", file_name(&path)),
+    };
+    Job::spawn(ctx, title, Basis::Read, move |progress, cancel| {
+        let opts = WriteOptions { progress: Some(progress), cancel: Some(cancel), ..Default::default() };
+        let mut message = String::new();
+        if !remove.is_empty() {
+            let r = lode::prune::Retention { remove, ..Default::default() };
+            match lode::prune::prune(&path, &creds, &r, &opts, false) {
+                Ok(s) => {
+                    message = format!("Removed {} version(s); {} kept.", s.removed.len(), s.kept.len());
+                    if !compact {
+                        message.push_str(&format!(
+                            " Their data stays in the file until you choose Compact (about {} to free).",
+                            human(s.reclaimable_bytes)
+                        ));
+                    }
+                }
+                Err(e) => return err_outcome(e),
+            }
+        }
+        if compact {
+            match lode::prune::compact(&path, &creds, &opts) {
+                Ok(s) => {
+                    if !message.is_empty() {
+                        message.push(' ');
+                    }
+                    message.push_str(&format!(
+                        "Compacted from {} to {}; the new archive was checked before it replaced the old one.",
+                        human(s.bytes_before),
+                        human(s.bytes_after)
+                    ));
+                }
+                Err(e) => return err_outcome(e),
+            }
+        }
+        match open_now(path, &creds) {
+            Outcome::Opened(opened) => Outcome::Rewritten { opened, message },
+            other => other,
+        }
+    })
+    .waiting("Reading the archive…")
 }
 
 fn foreign_view(entries: Vec<lode::foreign::ForeignEntry>) -> Vec<Entry> {

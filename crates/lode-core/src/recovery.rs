@@ -339,6 +339,13 @@ pub fn protect_with_progress(
     Ok(fin)
 }
 
+/// The redundancy setting (parts per million) of an archive's recovery data,
+/// or `None` if it has none, so rewriting the archive can keep it.
+pub fn ppm(file: &File) -> Result<Option<u32>> {
+    let len = file.metadata()?.len();
+    Ok(locate(file, len)?.map(|(l, _)| l.ppm))
+}
+
 /// Outcome of a physical integrity check or repair.
 #[derive(Debug, Clone, Default)]
 pub struct RepairReport {

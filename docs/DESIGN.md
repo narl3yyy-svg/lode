@@ -54,6 +54,27 @@ Why both chunks *and* blocks? Chunks are the right granularity for deduplication
 enough to find shared data), blocks are the right granularity for compression (large
 enough for context). Keeping them separate lets each be tuned independently.
 
+### Prune and compact
+
+Removing generations is split in two, like `git` and borg/restic do, and neither needs a
+format change:
+
+* **Prune** is logical. It appends a new index that lists fewer generations, through the
+  same crash-safe path as appending. A kept generation that only listed changes against a
+  removed one gets a new catalog with its complete view and becomes a snapshot, so every
+  kept generation shows exactly what it showed before. Retention rules count independently
+  (as in restic): a generation is kept if any rule keeps it.
+* **Compact** is physical. It writes a new file next to the archive with the header (archive
+  id, key slots) unchanged, copies data records whose chunks are all still used byte for
+  byte (their encryption binds the archive id and sequence number, not the offset), rebuilds
+  partly used blocks from the used chunks, so no data of a removed generation survives, and
+  writes fresh catalogs, index and recovery data. Before replacing the old file it reads
+  the new one back, verifies every record and compares every generation entry by entry,
+  down to the chunk identifiers, so a bug or a disk error cannot lose data.
+
+Until compaction, pruned data is still in the file (and in any copy of it); `lode prune`
+says so and `--compact` does both in one go.
+
 ### Codec routing
 
 Most archivers apply one algorithm to everything. Lode decides per block:

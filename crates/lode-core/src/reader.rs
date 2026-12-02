@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::catalog::{decode_catalog, ChunkRef, Entry, Index, Kind, RecordInfo, Segment};
 use crate::codec::decode_block;
-use crate::crypto::{unlock, Credential, Keys};
+use crate::crypto::{unlock, Credential, DataKey, Keys};
 use crate::error::{Error, IoContext, Result};
 use crate::format::{
     decode_meta, open_record, DataBody, Header, RecordHeader, RecordType, Trailer, MAX_HEADER_LEN, RECORD_HEADER_LEN,
@@ -78,6 +78,9 @@ pub struct Archive {
     len: u64,
     header: Header,
     keys: Keys,
+    /// The data key of an encrypted archive (wiped on drop), so a program can
+    /// reopen or rewrite the archive without asking for the password again.
+    data_key: Option<DataKey>,
     trailer: Trailer,
     index: Index,
     by_seq: HashMap<u64, usize>,
@@ -212,11 +215,8 @@ impl Archive {
         if expected_len != len {
             notes.push("archive end is damaged or was interrupted; opened the last complete version".into());
         }
-        let keys = if header.encrypted() {
-            Keys::from_data_key(&unlock(&header.slots, creds, &header.archive_id)?)
-        } else {
-            Keys::plain()
-        };
+        let data_key = if header.encrypted() { Some(unlock(&header.slots, creds, &header.archive_id)?) } else { None };
+        let keys = data_key.as_ref().map_or_else(Keys::plain, Keys::from_data_key);
         let idx_buf = read_at(&file, trailer.index_offset, trailer.index_len as usize)?;
         let (rh, body) =
             open_record(&idx_buf[..RECORD_HEADER_LEN], &idx_buf[RECORD_HEADER_LEN..], &keys, &header.archive_id)?;
@@ -241,6 +241,7 @@ impl Archive {
             len,
             header,
             keys,
+            data_key,
             trailer,
             index,
             by_seq,
@@ -270,12 +271,20 @@ impl Archive {
             trailer: Trailer { archive_id: header.archive_id, ..Default::default() },
             header,
             keys,
+            data_key: None,
             index,
             by_seq,
             cache: Mutex::new(BlockCache { map: HashMap::new(), order: VecDeque::new(), bytes: 0, cap: 512 << 20 }),
             root_hash: [0; 32],
             notes: Vec::new(),
         })
+    }
+
+    /// Credentials that open this archive again: its data key if it is
+    /// encrypted, none otherwise. For rewriting an open archive (prune,
+    /// compact) without asking for the password again.
+    pub fn credentials(&self) -> Vec<Credential> {
+        self.data_key.iter().cloned().map(Credential::DataKey).collect()
     }
 
     /// Hash of the index record. The index lists every record's hash, so this

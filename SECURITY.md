@@ -35,6 +35,14 @@ detects undefined behaviour and data races.
 memory. Every block states why it is sound, which the compiler and Clippy enforce; the
 desktop app forbids `unsafe` altogether.
 
+## Removing data
+
+`lode prune` removes generations from the archive's index, but their data stays in the
+file until `lode compact` (or `prune --compact`) rewrites it. Compaction leaves nothing of
+a removed generation in the new file: partly used blocks are rebuilt, not copied. Copies of
+the archive made earlier (backups, synced copies) and disk blocks the old file occupied are
+not affected; for those, only deleting the copies helps.
+
 ## Cryptography
 
 Since 0.5, Lode uses its own implementations of the primitives it needs (BLAKE3, SHA-2,

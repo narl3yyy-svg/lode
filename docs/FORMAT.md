@@ -178,6 +178,10 @@ varint  record count
 The index record's own hash commits to every record hash and is therefore a
 Merkle root of the archive; `lode info` prints it as *Root hash*.
 
+Generation numbers increase from one generation to the next but need not be
+contiguous: removing generations (`lode prune`) leaves gaps. A reader must
+look generations up by number.
+
 **View of generation g.** Take generations with number ≤ g in ascending order,
 starting from the last one flagged *snapshot* (or the first). Apply their
 catalogs in the listed order; a later entry replaces an earlier entry with the
@@ -299,6 +303,13 @@ writes new records after the old trailer, then a new index, header copy and
 trailer, and finally new recovery data over the whole new protected region.
 If interrupted, the previous trailer is found by the backward scan and the
 previous version remains readable.
+
+Removing generations uses the same procedure with no new data: the new index
+lists only the kept generations (a kept generation whose view depended on a
+removed one gets a new catalog with its complete view and the snapshot flag).
+Rewriting an archive without unused data (compaction) produces an ordinary
+archive; existing records may be copied unchanged, keeping their sequence
+numbers, because their authentication does not depend on their offset.
 
 
 ---

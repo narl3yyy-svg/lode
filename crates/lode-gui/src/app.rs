@@ -102,6 +102,16 @@ enum Prompt {
         message: String,
         retry: RetryFn,
     },
+    /// Remove versions and compact (next to the version switcher).
+    Versions {
+        /// (number, created, label, snapshot), oldest first.
+        versions: Vec<(u64, i64, String, bool)>,
+        remove: BTreeSet<u64>,
+        /// Free the space right away (compact after removing).
+        free_space: bool,
+        /// The remove button was pressed once; the next press confirms.
+        confirm: bool,
+    },
 }
 
 enum Picked {
@@ -744,6 +754,13 @@ impl LodeApp {
                 let title = if ok { "The archive is healthy" } else { "Damage found" };
                 self.result = Some(ResultView::new(ok, title, lines));
             }
+            Outcome::Rewritten { opened, message } => {
+                self.opened = Some(*opened);
+                self.dir.clear();
+                self.selected.clear();
+                self.rows = None;
+                self.result = Some(ResultView::new(true, "Done", vec![message]));
+            }
             Outcome::Repaired { message, ok } => {
                 let title = if ok { "Repair finished" } else { "Repair incomplete" };
                 self.result = Some(ResultView::new(ok, title, vec![message]));
@@ -1085,6 +1102,35 @@ impl LodeApp {
                     self.wizard = Some(w);
                 }
                 _ => {}
+            }
+        }
+        // LODE_SCENE=versions: the Manage versions window, version 1 picked and
+        // waiting for confirmation. LODE_TEST_PRUNE=N: remove version N and
+        // compact, for real.
+        {
+            static VERSIONS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            let ready = self.job.is_none() && self.opened.as_ref().is_some_and(|o| o.archive.is_some());
+            if ready && !VERSIONS.load(Ordering::SeqCst) {
+                if std::env::var("LODE_SCENE").is_ok_and(|s| s == "versions") {
+                    VERSIONS.store(true, Ordering::SeqCst);
+                    let a = self.opened.as_ref().and_then(|o| o.archive.as_ref()).expect("ready");
+                    let versions = a
+                        .index()
+                        .generations
+                        .iter()
+                        .map(|g| (g.number, g.created, g.label.clone(), g.replace))
+                        .collect();
+                    self.prompt = Some(Prompt::Versions {
+                        versions,
+                        remove: BTreeSet::from([1]),
+                        free_space: true,
+                        confirm: true,
+                    });
+                } else if let Some(n) = std::env::var("LODE_TEST_PRUNE").ok().and_then(|v| v.parse().ok()) {
+                    VERSIONS.store(true, Ordering::SeqCst);
+                    let a = self.opened.as_ref().and_then(|o| o.archive.as_ref()).expect("ready");
+                    self.job = Some(jobs::maintain(ctx, a, vec![n], true));
+                }
             }
         }
         if let Ok(dest) = std::env::var("LODE_TEST_EXTRACT_TO") {
@@ -1644,6 +1690,24 @@ impl LodeApp {
                         }
                         Err(e) => self.fail(e.to_string()),
                     }
+                }
+            }
+            if foreign.is_none()
+                && self.opened.as_ref().is_some_and(|o| o.archive.is_some())
+                && theme::secondary(ui, "Manage versions…")
+                    .on_hover_text("Remove old versions and free the space they use.")
+                    .clicked()
+            {
+                if let Some(a) = self.opened.as_ref().and_then(|o| o.archive.as_ref()) {
+                    let mut versions: Vec<_> = a
+                        .index()
+                        .generations
+                        .iter()
+                        .map(|g| (g.number, g.created, g.label.clone(), g.replace))
+                        .collect();
+                    versions.sort_by_key(|v| v.0);
+                    self.prompt =
+                        Some(Prompt::Versions { versions, remove: BTreeSet::new(), free_space: true, confirm: false });
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2225,6 +2289,100 @@ impl LodeApp {
                             app.job = Some(jobs::open_with_ssh(ctx, path, creds, locked, pass));
                         }));
                     }
+                });
+            }
+            Some(Prompt::Versions { versions, remove, free_space, confirm }) => {
+                egui::Modal::new(egui::Id::unique("versions")).frame(theme::modal_frame(ctx)).show(ctx, |ui| {
+                    ui.set_width(520.0);
+                    theme::h2(ui, "Manage versions");
+                    theme::muted(
+                        ui,
+                        "Each time files are added, the archive keeps a new version. Remove the versions you no \
+                         longer need; the others stay exactly as they are.",
+                    );
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                        for (n, created, label, snap) in versions.iter().rev() {
+                            let mut on = remove.contains(n);
+                            let text = format!(
+                                "Version {n} · {}{}{}",
+                                crate::local_time(*created),
+                                if *snap { " · snapshot" } else { "" },
+                                if label.is_empty() { String::new() } else { format!(" · {label}") }
+                            );
+                            if theme::checkbox(ui, &mut on, &text).changed() {
+                                if on {
+                                    remove.insert(*n);
+                                } else {
+                                    remove.remove(n);
+                                }
+                                *confirm = false;
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    if theme::checkbox(ui, free_space, "Free the space now (rewrite the archive without their data)")
+                        .changed()
+                    {
+                        *confirm = false;
+                    }
+                    let all = !versions.is_empty() && remove.len() == versions.len();
+                    if all {
+                        ui.label(RichText::new("At least one version must stay.").color(p.danger));
+                    } else if *confirm {
+                        ui.label(
+                            RichText::new(if *free_space {
+                                "The removed versions' files will be deleted from the archive for good."
+                            } else {
+                                "The removed versions will no longer be listed. Their data stays in the file \
+                                 until you compact it."
+                            })
+                            .color(p.danger),
+                        );
+                    } else if !*free_space && !remove.is_empty() {
+                        theme::muted(ui, "Without freeing the space, the archive does not get smaller yet.");
+                    }
+                    ui.add_space(8.0);
+                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                        let n = remove.len();
+                        let label = match (n, *confirm) {
+                            (0, _) => "Remove versions".to_string(),
+                            (_, true) => format!("Yes, remove {n}"),
+                            (1, false) => "Remove 1 version".to_string(),
+                            (_, false) => format!("Remove {n} versions"),
+                        };
+                        if theme::primary(ui, &label, n > 0 && !all && !busy).clicked() {
+                            if *confirm {
+                                let (list, compact) = (remove.iter().copied().collect::<Vec<_>>(), *free_space);
+                                action = Some(Box::new(move |app, ctx| {
+                                    app.prompt = None;
+                                    if let Some(a) = app.opened.as_ref().and_then(|o| o.archive.as_ref()) {
+                                        app.job = Some(jobs::maintain(ctx, a, list, compact));
+                                    }
+                                }));
+                            } else {
+                                *confirm = true;
+                            }
+                        }
+                        if theme::secondary(ui, "Compact")
+                            .on_hover_text(
+                                "Rewrite the archive with only the data its versions use (after versions were \
+                                 removed earlier). It is checked before it replaces the old file.",
+                            )
+                            .clicked()
+                            && !busy
+                        {
+                            action = Some(Box::new(|app, ctx| {
+                                app.prompt = None;
+                                if let Some(a) = app.opened.as_ref().and_then(|o| o.archive.as_ref()) {
+                                    app.job = Some(jobs::maintain(ctx, a, Vec::new(), true));
+                                }
+                            }));
+                        }
+                        if theme::secondary(ui, "Cancel").clicked() {
+                            action = Some(Box::new(|app, _| app.prompt = None));
+                        }
+                    });
                 });
             }
             Some(Prompt::Exists { message, .. }) => {
