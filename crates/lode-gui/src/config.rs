@@ -42,8 +42,10 @@ pub struct Config {
     pub recent: Vec<PathBuf>,
     /// Last choice of password, SSH key or both.
     pub lock: Lock,
-    /// SSH public keys last used to encrypt (public, not secret).
-    pub ssh_keys: String,
+    /// The settings file still holds the SSH keys that earlier versions
+    /// remembered; saving again removes them. (Keys are no longer kept: each
+    /// new archive starts with an empty key box.)
+    pub stale_ssh_keys: bool,
     /// Where the user keeps the private key chosen to open archives (the
     /// path only; the key itself is never copied).
     pub key_file: Option<PathBuf>,
@@ -57,7 +59,7 @@ impl Default for Config {
             recovery_percent: 3.0,
             recent: Vec::new(),
             lock: Lock::Password,
-            ssh_keys: String::new(),
+            stale_ssh_keys: false,
             key_file: None,
         }
     }
@@ -111,9 +113,7 @@ impl Config {
             Some("both") => Lock::Both,
             _ => Lock::Password,
         };
-        if let Some(v) = m.get("ssh_keys").and_then(Value::str) {
-            c.ssh_keys = v.to_string();
-        }
+        c.stale_ssh_keys = m.contains_key("ssh_keys");
         c.key_file = m.get("key_file").and_then(Value::str).map(PathBuf::from);
         Some(c)
     }
@@ -139,7 +139,6 @@ impl Config {
             Lock::Both => "both",
         };
         t += &format!("lock = {}\n", kv::quote(lock));
-        t += &format!("ssh_keys = {}\n", kv::quote(&self.ssh_keys));
         if let Some(k) = &self.key_file {
             t += &format!("key_file = {}\n", kv::quote(&k.to_string_lossy()));
         }
@@ -181,14 +180,17 @@ mod tests {
             recovery_percent: 7.5,
             recent: vec![PathBuf::from("/a \"b\".lode")],
             lock: Lock::Both,
-            ssh_keys: "ssh-ed25519 AAAA one\nssh-ed25519 BBBB two".into(),
             key_file: Some(PathBuf::from("/keys/k")),
             ..Default::default()
         };
         let d = Config::parse(&c.to_text()).unwrap();
         assert!(d.wizard_done && d.recovery_percent == 7.5 && d.lock == Lock::Both);
         assert_eq!(d.recent, c.recent);
-        assert_eq!(d.ssh_keys, c.ssh_keys);
+        // SSH keys saved by older versions are dropped on the next save.
+        let old = Config::parse("wizard_done = true\nssh_keys = \"ssh-ed25519 AAAA one\"\n").unwrap();
+        assert!(old.stale_ssh_keys && old.wizard_done);
+        assert!(!old.to_text().contains("ssh_keys"));
+        assert!(!Config::parse(&old.to_text()).unwrap().stale_ssh_keys);
         assert_eq!(d.key_file, c.key_file);
         // Settings files from older versions (with a compression mode) still load.
         let old = Config::parse("mode = \"smallest\"\nencrypt_by_default = true\nwizard_done = true\n").unwrap();

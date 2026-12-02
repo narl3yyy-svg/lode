@@ -82,6 +82,10 @@ number, documented in [docs/FORMAT.md](docs/FORMAT.md).
   LCM codec (Appendix A) and the filters (Appendix B).
 
 ### Fixed
+- Desktop app: the SSH public key used for one archive no longer shows up for the next.
+  The key box is emptied after an archive is created and after an extraction, and keys
+  are no longer saved in the settings file; keys earlier versions saved there are removed
+  when the app starts.
 - `lode repair` could make damage permanent. When the damage also hit the same part of
   both copies of the recovery table, the data it describes could not be checked, yet
   repair rebuilt the recovery data from it and reported success. Such data is now first

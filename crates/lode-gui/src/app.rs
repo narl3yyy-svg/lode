@@ -434,7 +434,11 @@ impl LodeApp {
             placement: crate::placement::Tracker::new(!compact),
         };
         app.lock = app.cfg.lock;
-        app.ssh_keys = app.cfg.ssh_keys.clone();
+        if app.cfg.stale_ssh_keys {
+            // Forget the keys older versions remembered.
+            app.cfg.stale_ssh_keys = false;
+            app.cfg.save();
+        }
         if let Some(k) = app.cfg.key_file.clone().filter(|k| k.is_file()) {
             app.key_locked = key_needs_passphrase(&k);
             app.key_file = Some(k);
@@ -594,10 +598,6 @@ impl LodeApp {
                         }
                     }
                 }
-                if self.cfg.ssh_keys != self.ssh_keys.trim() {
-                    self.cfg.ssh_keys = self.ssh_keys.trim().to_string();
-                    self.cfg.save();
-                }
             }
             if self.cfg.lock != self.lock {
                 self.cfg.lock = self.lock;
@@ -660,6 +660,8 @@ impl LodeApp {
                 self.cfg.add_recent(path.clone());
                 self.pw1.zeroize();
                 self.pw2.zeroize();
+                // The next archive starts with an empty key box too.
+                self.ssh_keys.clear();
                 // Kept short: a check mark (the archive was read back and
                 // every file verified), the size before and after, and only
                 // warnings worth reading.
@@ -731,6 +733,7 @@ impl LodeApp {
             }
             Outcome::Extracted { dest, report } => {
                 self.pending_extract = None;
+                self.ssh_keys.clear();
                 if let Some(file) = self.open_after_extract.take() {
                     open_with_default_app(&file);
                     return;
@@ -1220,6 +1223,23 @@ impl LodeApp {
                     let a = self.opened.as_ref().and_then(|o| o.archive.as_ref()).expect("ready");
                     self.job = Some(jobs::maintain(ctx, a, vec![n], true));
                 }
+            }
+        }
+        // LODE_TEST_CREATE=1: press Create archive once the scene filled the
+        // page in, then close the result, to show the page as it is after.
+        if std::env::var_os("LODE_TEST_CREATE").is_some() {
+            static STEP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+            match STEP.load(Ordering::SeqCst) {
+                0 if n > 5 && self.job.is_none() => {
+                    STEP.store(1, Ordering::SeqCst);
+                    self.create_clicked(ctx);
+                }
+                1 if self.job.is_none() && self.result.is_some() => {
+                    STEP.store(2, Ordering::SeqCst);
+                    self.result = None;
+                    self.page = Page::Create;
+                }
+                _ => {}
             }
         }
         if let Ok(dest) = std::env::var("LODE_TEST_EXTRACT_TO") {
