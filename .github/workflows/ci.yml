@@ -23,24 +23,24 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Clippy (LCM encoder for fuzzing and benchmarks)
-        run: cargo clippy -p lode-core --all-targets --features lcm-encoder -- -D warnings
+        run: cargo clippy -p lode-archive --all-targets --features lcm-encoder -- -D warnings
       - name: Clippy (screenshot test hook)
         run: cargo clippy -p lode-gui --features screenshot -- -D warnings
       - name: Test
         run: cargo test --workspace
       - name: Build without FUSE
-        run: cargo build -p lode-cli --no-default-features
+        run: cargo build -p lode-archive-cli --no-default-features
       - name: Ready for crates.io (docs build cleanly, packages build on their own)
         run: |
           v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
-          grep -q "^lode-core = { path = \"crates/lode-core\", version = \"$v\" }" Cargo.toml \
-            || { echo "workspace.dependencies lode-core version must be $v"; exit 1; }
-          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p lode-core -p lode-cli
-          cargo package --locked -p lode-core -p lode-cli
+          grep -q "^lode-archive = { path = \"crates/lode-core\", version = \"$v\" }" Cargo.toml \
+            || { echo "workspace.dependencies lode-archive version must be $v"; exit 1; }
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p lode-archive -p lode-archive-cli
+          cargo package --locked -p lode-archive -p lode-archive-cli
       - name: Library and CLI have no dependencies
         run: |
-          test "$(cargo tree -p lode-core -e normal,build --prefix none | wc -l)" -eq 1
-          test "$(cargo tree -p lode-cli -e normal,build --prefix none | sort -u | wc -l)" -eq 2
+          test "$(cargo tree -p lode-archive -e normal,build --prefix none | wc -l)" -eq 1
+          test "$(cargo tree -p lode-archive-cli -e normal,build --prefix none | sort -u | wc -l)" -eq 2
 
   constant-time:
     name: Constant-time check (Valgrind)
@@ -65,7 +65,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install zstandard==0.25.0
-      - run: cargo build -p lode-cli
+      - run: cargo build -p lode-archive-cli
       # tools/lode-read.py was written from docs/FORMAT.md alone. It must read
       # the corpus and archives the current lode writes exactly as lode does.
       - run: python tools/test-lode-read.py target/debug/lode
@@ -76,7 +76,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install 1.85 --profile minimal
-      - run: cargo +1.85 build --locked -p lode-core -p lode-cli
+      - run: cargo +1.85 build --locked -p lode-archive -p lode-archive-cli
 
   offline:
     name: Build from the offline source bundle
@@ -114,7 +114,7 @@ jobs:
       - run: rustup target add x86_64-unknown-linux-musl
       - name: Static command-line binary
         run: |
-          cargo build --release --locked -p lode-cli --target x86_64-unknown-linux-musl
+          cargo build --release --locked -p lode-archive-cli --target x86_64-unknown-linux-musl
           cd target/x86_64-unknown-linux-musl/release
           # The manual page and completions, generated from lode's own options.
           mkdir -p share/man/man1 share/bash-completion/completions share/zsh/site-functions share/fish/vendor_completions.d

@@ -1,6 +1,6 @@
 [package]
-name = "lode-core"
-description = "Core library for the Lode archive format"
+name = "lode-archive"
+description = "The Lode archive format: deduplicating, self-healing, encrypted archives (no dependencies)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
