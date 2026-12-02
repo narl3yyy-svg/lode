@@ -28,6 +28,13 @@ jobs:
         run: cargo test --workspace
       - name: Build without FUSE
         run: cargo build -p lode-cli --no-default-features
+      - name: Ready for crates.io (docs build cleanly, packages build on their own)
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          grep -q "^lode-core = { path = \"crates/lode-core\", version = \"$v\" }" Cargo.toml \
+            || { echo "workspace.dependencies lode-core version must be $v"; exit 1; }
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p lode-core -p lode-cli
+          cargo package --locked -p lode-core -p lode-cli
       - name: Library and CLI have no dependencies
         run: |
           test "$(cargo tree -p lode-core -e normal,build --prefix none | wc -l)" -eq 1
@@ -107,7 +114,13 @@ jobs:
         run: |
           cargo build --release --locked -p lode-cli --target x86_64-unknown-linux-musl
           cd target/x86_64-unknown-linux-musl/release
-          tar czf lode-${GITHUB_REF_NAME}-x86_64-linux.tar.gz lode
+          # The manual page and completions, generated from lode's own options.
+          mkdir -p share/man/man1 share/bash-completion/completions share/zsh/site-functions share/fish/vendor_completions.d
+          ./lode __generate man > share/man/man1/lode.1
+          ./lode __generate bash > share/bash-completion/completions/lode
+          ./lode __generate zsh > share/zsh/site-functions/_lode
+          ./lode __generate fish > share/fish/vendor_completions.d/lode.fish
+          tar czf lode-${GITHUB_REF_NAME}-x86_64-linux.tar.gz lode share
           sha256sum lode-${GITHUB_REF_NAME}-x86_64-linux.tar.gz > lode-${GITHUB_REF_NAME}-x86_64-linux.tar.gz.sha256
       - name: Source (.zip and .tar.xz, with the vendored crates)
         run: scripts/source-bundle.sh

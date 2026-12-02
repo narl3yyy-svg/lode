@@ -38,6 +38,10 @@ integration=(
   "$DATA_HOME/icons/hicolor/scalable/mimetypes/application-x-lode.svg"
   "$DATA_HOME/mime/packages/lode.xml"
   "$DATA_HOME/kio/servicemenus/lode-compress.desktop"
+  "$DATA_HOME/man/man1/lode.1"
+  "$DATA_HOME/bash-completion/completions/lode"
+  "$DATA_HOME/zsh/site-functions/_lode"
+  "$DATA_HOME/fish/vendor_completions.d/lode.fish"
   "$DATA_HOME/kio/servicemenus/lode-archive.desktop"
   "$DATA_HOME/kio/servicemenus/lode-other-archives.desktop"
 )
@@ -72,7 +76,7 @@ fi
 
 section "This will remove"
 for f in "${binaries[@]}"; do note "program       $f"; done
-if (( ${#present_integration[@]} )); then note "desktop       app menu entry, icons, .lode file type, right-click menu"; fi
+if (( ${#present_integration[@]} )); then note "desktop       app menu entry, icons, .lode file type, right-click menu, manual page, shell completions"; fi
 for d in "${dirs[@]}"; do note "folder        $d"; done
 if [[ -n "$build_dir" ]]; then note "build output  $build_dir"; fi
 if (( ! KEEP_DEPS )); then

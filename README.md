@@ -209,6 +209,17 @@ library. Every release also has a ready-made static binary that runs on any x86-
 `lode mount` needs FUSE 3 (`fusermount3`, package `fuse3`). To build without it:
 `cargo install --path crates/lode-cli --no-default-features`.
 
+`install.sh` also installs the manual page (`man lode`) and completions for bash, zsh and
+fish; the static binary's archive carries them under `share/`. For a `cargo install`, write
+them yourself, for example:
+
+```bash
+lode __generate man > ~/.local/share/man/man1/lode.1
+lode __generate bash > ~/.local/share/bash-completion/completions/lode
+lode __generate fish > ~/.local/share/fish/vendor_completions.d/lode.fish
+lode __generate zsh > ~/.local/share/zsh/site-functions/_lode   # and add that folder to fpath
+```
+
 ### What does "Recovery 3 %" mean?
 
 Recovery data is extra information stored in the archive that lets Lode **repair** it if part
@@ -301,7 +312,7 @@ lode c - ./dir | ssh host 'cat > dir.lode'
 lode cat archive.lode path/in/archive.txt | less
 ```
 
-Run `lode help <command>` for all options.
+Run `lode help <command>` or `man lode` for all options.
 
 | Command | Alias | Purpose |
 |---|---|---|

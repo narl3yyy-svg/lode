@@ -1,4 +1,4 @@
-//! XXH64 (https://github.com/Cyan4973/xxHash/blob/dev/doc/xxhash_spec.md),
+//! XXH64 (<https://github.com/Cyan4973/xxHash/blob/dev/doc/xxhash_spec.md>),
 //! used for zstd frame checksums.
 
 const P1: u64 = 0x9E3779B185EBCA87;

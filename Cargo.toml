@@ -10,6 +10,13 @@ rust-version = "1.85"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/narl3yyy-svg/lode"
 authors = ["narl3yyy-svg"]
+keywords = ["archive", "backup", "deduplication", "encryption", "reed-solomon"]
+categories = ["compression", "command-line-utilities", "cryptography", "filesystem"]
+
+[workspace.dependencies]
+# Keep this version equal to the workspace version (CI checks it): crates.io
+# needs it to publish the command line, which depends on the library.
+lode-core = { path = "crates/lode-core", version = "0.6.2" }
 
 [profile.release]
 lto = "thin"

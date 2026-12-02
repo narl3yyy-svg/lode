@@ -48,6 +48,12 @@ number, documented in [docs/FORMAT.md](docs/FORMAT.md).
   (plus `zstandard`), written from FORMAT.md without looking at Lode's code, to prove the
   specification is complete. CI checks that it reads the corpus and archives the current
   `lode` writes exactly as `lode` does.
+- A manual page (`man lode`) and bash, zsh and fish completions, generated from the same
+  tables as `--help` by `lode __generate man|bash|zsh|fish`. `install.sh` installs them,
+  `uninstall.sh` removes them, and the static binary's release archive carries them.
+- The library and the command line are ready for crates.io: metadata, a versioned
+  dependency between them, warning-free documentation for docs.rs, and a CI check that
+  both package and build on their own. (Not published yet.)
 - Library: `prune::{plan, prune, compact}`, `keyslots`, `sshsig`, `crypto::ed25519`,
   `recovery::ppm`, `reader::root_hash`, `reader::Archive::credentials`,
   `ssh::parse_private_ed25519`, `ssh::SshPublic::ed25519`.

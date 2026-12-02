@@ -21,7 +21,7 @@ cat <<TXT
 
 | File | What it is |
 |---|---|
-| \`lode-v$version-x86_64-linux.tar.gz\` | The \`lode\` command as one static binary for any x86-64 Linux; needs no libraries. |
+| \`lode-v$version-x86_64-linux.tar.gz\` | The \`lode\` command as one static binary for any x86-64 Linux; needs no libraries. With its manual page and bash, zsh and fish completions under \`share/\`. |
 | \`lode-$version-source.zip\` | The complete source, with the source of every crate the desktop app uses; builds without internet access (see \`BUILDING-OFFLINE.md\` inside). |
 | \`lode-$version-source.tar.xz\` | The same files as the .zip, smaller. |
 | \`*.sha256\` | Checksums: \`sha256sum -c FILE.sha256\` |

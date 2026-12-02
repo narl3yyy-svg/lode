@@ -1,4 +1,4 @@
-//! BLAKE3 (https://github.com/BLAKE3-team/BLAKE3-specs), written from the
+//! BLAKE3 (<https://github.com/BLAKE3-team/BLAKE3-specs>), written from the
 //! specification: hashing, keyed hashing, key derivation and extendable
 //! output. Large inputs are hashed on several threads; the result is the same
 //! as hashing on one.

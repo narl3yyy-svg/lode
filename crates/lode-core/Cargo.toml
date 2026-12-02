@@ -7,6 +7,12 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+# The golden corpus and test vectors stay in the repository.
+include = ["src/**/*.rs", "Cargo.toml"]
 
 [lib]
 name = "lode"

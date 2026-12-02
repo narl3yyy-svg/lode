@@ -7,13 +7,16 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
 
 [[bin]]
 name = "lode"
 path = "src/main.rs"
 
 [dependencies]
-lode-core = { path = "../lode-core" }
+lode-core.workspace = true
 
 [features]
 default = ["mount"]

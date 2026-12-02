@@ -8,6 +8,7 @@ mod args;
 mod err;
 #[cfg(feature = "mount")]
 mod fuse;
+mod generate;
 #[cfg(feature = "mount")]
 mod mount;
 mod ui;
@@ -563,6 +564,19 @@ fn parse_cli() -> Result<Option<(bool, Cmd)>> {
     let argv: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     let mut quiet = false;
     let mut rest = argv.as_slice();
+    // Hidden: the manual page and shell completions (install.sh, release).
+    if rest.first().map(String::as_str) == Some("__generate") {
+        let cmds = commands();
+        let text = match rest.get(1).map(String::as_str) {
+            Some("man") => generate::man(&cmds, ABOUT, LONG_ABOUT, EXAMPLES),
+            Some("bash") => generate::bash(&cmds),
+            Some("zsh") => generate::zsh(&cmds),
+            Some("fish") => generate::fish(&cmds),
+            _ => bail!("usage: lode __generate man|bash|zsh|fish"),
+        };
+        print!("{text}");
+        return Ok(None);
+    }
     // Global options before the command.
     while let Some(first) = rest.first() {
         match first.as_str() {

@@ -36,7 +36,11 @@ Thank you for helping. A few guidelines keep the project reliable:
    night (`scripts/miri.sh`), which detects undefined behaviour and data races in them.
 9. **Cryptography** changes must pass `scripts/ctgrind.sh` (constant time, needs
    Valgrind); see SECURITY.md.
-10. **Benchmarks**: changes to compression must report results from
+10. **Releases** bump `version` in the workspace `Cargo.toml` and the `lode-core` version
+    under `[workspace.dependencies]` together (CI checks they match), and add a CHANGELOG
+    section. The manual page and completions are generated from the command tables in
+    `crates/lode-cli/src/main.rs`; there is nothing to edit by hand.
+11. **Benchmarks**: changes to compression must report results from
    `scripts/bench.sh` on representative data.
 
 Lode is licensed under GPL-3.0-or-later; contributions are accepted under the same
