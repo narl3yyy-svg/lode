@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.narl3yyy_svg.Lode</id>
+  <name>Lode</name>
+  <summary>Deduplicating, self-healing, encrypted archives</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <developer id="io.github.narl3yyy_svg">
+    <name>narl3yyy-svg</name>
+  </developer>
+  <description>
+    <p>
+      Lode creates archives that store duplicate data only once, pick the best compressor for
+      each kind of content, encrypt everything including file names, and carry recovery data
+      so damaged archives can be repaired.
+    </p>
+    <p>
+      It also opens zip, 7z, rar, tar and other archives, keeps every earlier version of a
+      backup, and can sign archives with an SSH key.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.narl3yyy_svg.Lode.desktop</launchable>
+  <url type="homepage">https://github.com/narl3yyy-svg/lode</url>
+  <url type="bugtracker">https://github.com/narl3yyy-svg/lode/issues</url>
+  <categories>
+    <category>Utility</category>
+  </categories>
+  <provides>
+    <binary>lode</binary>
+    <binary>lode-gui</binary>
+    <mediatype>application/x-lode</mediatype>
+  </provides>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.6.2" date="2026-11-30"/>
+  </releases>
+</component>

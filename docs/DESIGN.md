@@ -222,6 +222,14 @@ writes and removes them itself, so the wizard, Settings, `install.sh` and `unins
 one implementation (`lode-gui integrate …`). Service menus point at the absolute path of the
 running binary, and `install.sh` re-points them after installing.
 
+The Flatpak (`packaging/flatpak`) uses the freedesktop runtime rather than the KDE one: the
+app draws its own interface with egui and needs neither Qt nor GTK. It builds from the
+offline source bundle, since Flatpak builds have no network. Inside the sandbox the app leaves
+the host's desktop integration alone (the Flatpak exports its own launcher and file type), and
+the command line is built without `lode mount`. An AppImage is not provided: its tools are
+published only as rolling "continuous" builds that cannot be pinned, which does not fit a
+project whose release must build from its own source bundle.
+
 File dialogs go through the XDG desktop portal (`org.freedesktop.portal.FileChooser`), so
 people get their desktop's dialog with its bookmarks and network places, and a sandboxed build
 (Flatpak) gets file access through it. The D-Bus client is `zbus`, already in the build for

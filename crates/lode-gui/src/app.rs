@@ -2024,6 +2024,10 @@ impl LodeApp {
             });
             theme::card(ui, |ui| {
                 theme::h2(ui, "Desktop integration");
+                if integrate::sandboxed() {
+                    theme::muted(ui, integrate::SANDBOX_NOTE);
+                    return;
+                }
                 let exe = integrate::current_exe();
                 let mut desktop = integrate::desktop_enabled();
                 if theme::switch_row(

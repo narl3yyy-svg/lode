@@ -151,9 +151,13 @@ fn main() -> ExitCode {
     }
 }
 
-/// winit supports dropping files onto a window, and setting its icon, only
-/// on X11. On a Wayland session Lode therefore runs through XWayland (always
-/// present on KDE Plasma and GNOME). `LODE_WAYLAND=1` forces native Wayland.
+/// winit 0.30 (what eframe 0.37 and 0.38 use) supports dropping files onto a
+/// window, and setting its icon, only on X11: its Wayland backend never sends
+/// file-drop events and its `set_window_icon` does nothing. On a Wayland
+/// session Lode therefore runs through XWayland (always present on KDE Plasma
+/// and GNOME). winit 0.31 (in beta) adds both on Wayland, so native Wayland
+/// can become the default once eframe moves to it. `LODE_WAYLAND=1` forces
+/// native Wayland now.
 fn use_x11() -> bool {
     let wayland_forced = std::env::var("LODE_WAYLAND").is_ok_and(|v| v == "1");
     let has_x = std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty());
@@ -193,7 +197,8 @@ fn run(launch: Launch, renderer: eframe::Renderer) -> eframe::Result {
     };
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Lode")
-        .with_app_id("lode")
+        // The desktop file's name, so the desktop shows the right icon.
+        .with_app_id(std::env::var("FLATPAK_ID").unwrap_or_else(|_| "lode".into()))
         .with_inner_size(size)
         .with_min_inner_size(min);
     if let Some(icon) = window_icon() {

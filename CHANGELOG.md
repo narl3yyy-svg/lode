@@ -63,6 +63,12 @@ number, documented in [docs/FORMAT.md](docs/FORMAT.md).
   Lode's own dialogs remain the fallback when no portal runs (`LODE_FILE_DIALOG=own` forces
   them). No new dependency: the D-Bus client was already in the app.
 
+- A Flatpak (`packaging/flatpak`, built by `build.sh` and every night in CI): the desktop
+  app and the command line on the freedesktop runtime, built offline from the source
+  bundle. Inside it, the app leaves the host's desktop integration to the Flatpak.
+- Native Wayland stays opt-in (`LODE_WAYLAND=1`): winit 0.30, which the interface library
+  uses, has no drag and drop or window icons on Wayland. winit 0.31 (beta) adds both.
+
 ### Documentation
 - FORMAT.md, corrected and completed where writing that reader showed gaps: a hard link's
   target may come after the link (the text said "earlier"); what a valid trailer is and

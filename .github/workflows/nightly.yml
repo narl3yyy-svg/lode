@@ -29,6 +29,21 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: scripts/miri.sh
 
+  flatpak:
+    name: Flatpak
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends flatpak flatpak-builder
+      - run: flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+      - run: packaging/flatpak/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lode-flatpak
+          path: packaging/flatpak/lode.flatpak
+
   fuzz:
     name: Fuzz ${{ matrix.target }}
     runs-on: ubuntu-latest

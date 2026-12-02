@@ -198,6 +198,15 @@ cd lode-0.6.2-source
 The release also has a static `lode` binary (`lode-vVERSION-x86_64-linux.tar.gz`) for the
 command line alone: unpack it and put `lode` anywhere on your `PATH`.
 
+### Flatpak (any Linux)
+
+`packaging/flatpak/build.sh` builds a Flatpak of the desktop app and the `lode` command
+(`flatpak install --user packaging/flatpak/lode.flatpak`; run the command as
+`flatpak run --command=lode io.github.narl3yyy_svg.Lode`). It may read and write your home
+folder and removable drives. Inside the sandbox `lode mount` (FUSE) and the Dolphin
+right-click menu are not available, and other archive formats open only if the runtime
+provides libarchive.
+
 ### Command line only (any Linux)
 
 ```bash
@@ -249,9 +258,11 @@ installed. Lode adds its own *Lode* submenu next to it. To hide Ark's entries, u
 
 ### Troubleshooting
 
-* **Drag and drop / window icon on Wayland.** The windowing library Lode uses supports dropping
-  files and window icons only on X11, so on a Wayland session Lode runs through XWayland
-  (built into KDE Plasma and GNOME). To force native Wayland anyway: `LODE_WAYLAND=1 lode-gui`.
+* **Drag and drop / window icon on Wayland.** The windowing library Lode uses (winit 0.30)
+  supports dropping files and window icons only on X11, so on a Wayland session Lode runs
+  through XWayland (built into KDE Plasma and GNOME). winit 0.31, still in beta, adds both on
+  Wayland; Lode will switch to native Wayland once its interface library moves to it. To force
+  native Wayland anyway: `LODE_WAYLAND=1 lode-gui`.
 * **The window does not open.** Lode draws with OpenGL and falls back to software rendering
   automatically, for example when there is no working GPU driver.
   To force software rendering: `LODE_RENDERER=software lode-gui`.

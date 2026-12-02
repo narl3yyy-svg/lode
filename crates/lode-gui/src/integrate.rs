@@ -248,6 +248,18 @@ Exec={e} convert %F
 }
 
 /// The program path desktop files should launch.
+/// Whether Lode runs inside a Flatpak sandbox. The Flatpak itself provides
+/// the menu entry and the `.lode` file type; files written to the host's
+/// `~/.local/share` from inside would point at paths the host cannot run, so
+/// the desktop integration is left alone there.
+pub fn sandboxed() -> bool {
+    std::env::var_os("FLATPAK_ID").is_some() || Path::new("/.flatpak-info").exists()
+}
+
+/// The note shown instead of the integration switches inside a Flatpak.
+pub const SANDBOX_NOTE: &str = "Installed as a Flatpak: the application menu entry and the .lode file \
+    type come with it. The Dolphin right-click menu is not available from inside the sandbox.";
+
 pub fn current_exe() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("lode-gui"))
 }

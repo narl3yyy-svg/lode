@@ -1,0 +1,49 @@
+# Flatpak manifest for the Lode desktop app and the `lode` command.
+# Build with packaging/flatpak/build.sh, which first makes the offline source
+# bundle (scripts/source-bundle.sh): Flatpak builds have no network, and the
+# bundle carries the source of every crate the app uses.
+id: io.github.narl3yyy_svg.Lode
+# The app draws its own interface (egui) and needs no Qt or GTK: the plain
+# freedesktop runtime is enough and much smaller than the KDE one.
+runtime: org.freedesktop.Platform
+runtime-version: '25.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: lode-gui
+finish-args:
+  - --share=ipc
+  # Drag and drop needs X11 (XWayland) with the windowing library the app
+  # uses today; native Wayland is allowed too (LODE_WAYLAND=1).
+  - --socket=x11
+  - --socket=wayland
+  - --device=dri
+  # Archives are created and extracted next to the files people work on,
+  # and "Extract here" writes beside the archive: file access through the
+  # portal alone (single files) is not enough.
+  - --filesystem=home
+  - --filesystem=/media
+  - --filesystem=/run/media
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/lode/cargo-home
+modules:
+  - name: lode
+    buildsystem: simple
+    build-commands:
+      # The desktop app, and the command line without `lode mount` (FUSE is
+      # not available inside the sandbox).
+      - cargo build --release --offline --locked -p lode-gui
+      - cargo build --release --offline --locked -p lode-cli --no-default-features
+      - install -Dm755 target/release/lode-gui /app/bin/lode-gui
+      - install -Dm755 target/release/lode /app/bin/lode
+      - install -Dm644 assets/lode.svg /app/share/icons/hicolor/scalable/apps/io.github.narl3yyy_svg.Lode.svg
+      - install -Dm644 packaging/flatpak/io.github.narl3yyy_svg.Lode.desktop /app/share/applications/io.github.narl3yyy_svg.Lode.desktop
+      - install -Dm644 packaging/flatpak/io.github.narl3yyy_svg.Lode.metainfo.xml /app/share/metainfo/io.github.narl3yyy_svg.Lode.metainfo.xml
+      - install -Dm644 packaging/flatpak/io.github.narl3yyy_svg.Lode.xml /app/share/mime/packages/io.github.narl3yyy_svg.Lode.xml
+      - mkdir -p /app/share/man/man1 && /app/bin/lode __generate man > /app/share/man/man1/lode.1
+    sources:
+      # Made by build.sh from scripts/source-bundle.sh.
+      - type: archive
+        path: lode-source.tar.xz

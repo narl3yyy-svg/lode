@@ -94,6 +94,9 @@ impl Wizard {
         cfg.recovery_percent = self.recovery;
         cfg.wizard_done = true;
         cfg.save();
+        if integrate::sandboxed() {
+            return Ok(());
+        }
         let exe = integrate::current_exe();
         let mut errs = Vec::new();
         let r = if self.desktop { integrate::enable_desktop(&exe) } else { integrate::disable_desktop() };
@@ -176,6 +179,12 @@ impl Wizard {
     fn integration(&mut self, ui: &mut egui::Ui) {
         let p = palette(ui.ctx());
         theme::h1(ui, "Desktop integration");
+        if integrate::sandboxed() {
+            ui.add_space(14.0);
+            theme::muted(ui, integrate::SANDBOX_NOTE);
+            self.context_menu = false;
+            return;
+        }
         theme::muted(ui, "Choose how Lode fits into your desktop. You can change this later in Settings.");
         ui.add_space(14.0);
         theme::switch_row(
@@ -242,7 +251,9 @@ impl Wizard {
             ui,
             "🖱",
             "Right-click menu",
-            if self.context_menu {
+            if integrate::sandboxed() {
+                "Not available in the Flatpak."
+            } else if self.context_menu {
                 "Right-click files in Dolphin and choose Lode › Compress here."
             } else {
                 "Off. Turn it on any time in Settings."

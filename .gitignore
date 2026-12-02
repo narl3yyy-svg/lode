@@ -7,3 +7,8 @@
 !crates/*/tests/corpus/*.lode
 /dist
 /fuzz/Cargo.lock
+/packaging/flatpak/build
+/packaging/flatpak/repo
+/packaging/flatpak/.flatpak-builder
+/packaging/flatpak/lode-source.tar.xz
+/packaging/flatpak/lode.flatpak
