@@ -27,6 +27,7 @@ pub mod error;
 pub mod extract;
 pub mod foreign;
 pub mod format;
+pub mod keyslots;
 pub mod par;
 pub mod prune;
 pub mod reader;

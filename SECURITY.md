@@ -43,6 +43,15 @@ a removed generation in the new file: partly used blocks are rebuilt, not copied
 the archive made earlier (backups, synced copies) and disk blocks the old file occupied are
 not affected; for those, only deleting the copies helps.
 
+## Changing passwords and keys
+
+`lode key` adds, removes and changes the passwords and public keys of an encrypted archive.
+The archive's data key never changes, so a removed password or key only stops working for
+the new file. Someone who kept a copy of the archive from before and knows a removed
+password (or holds a removed key) can unwrap the data key from that copy, and the data key
+opens the new file too, including anything added later. To lock someone out for good,
+extract the archive, create a new one (it gets a new data key) and delete every old copy.
+
 ## Cryptography
 
 Since 0.5, Lode uses its own implementations of the primitives it needs (BLAKE3, SHA-2,

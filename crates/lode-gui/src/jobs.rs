@@ -356,6 +356,47 @@ pub fn repair(ctx: &egui::Context, path: PathBuf) -> Job {
     .waiting("Checking every part of the archive…")
 }
 
+/// A change to an archive's key slots.
+pub enum KeyOp {
+    Add(lode::keyslots::NewSlot),
+    Remove(usize),
+    Passwd(usize, Zeroizing<Vec<u8>>),
+}
+
+/// Change the key slots of an open encrypted archive (with its data key, so
+/// no password is asked again), then reopen it.
+pub fn keys(ctx: &egui::Context, archive: &Archive, op: KeyOp) -> Job {
+    let path = archive.path().to_path_buf();
+    let creds = archive.credentials();
+    let title = format!("Changing the keys of {}", file_name(&path));
+    Job::spawn(ctx, title, Basis::Read, move |progress, cancel| {
+        let opts = WriteOptions { progress: Some(progress), cancel: Some(cancel), ..Default::default() };
+        let (r, message) = match op {
+            KeyOp::Add(slot) => {
+                (lode::keyslots::add(&path, &creds, &[slot], &opts), "Added: it now opens the archive too.")
+            }
+            // The app holds only the data key, so it cannot tell whether a
+            // password remains that the user knows; the window asks first.
+            KeyOp::Remove(i) => (
+                lode::keyslots::remove(&path, &creds, i, &opts, true),
+                "Removed. Copies of the archive made before still open with the removed password or key.",
+            ),
+            KeyOp::Passwd(i, pw) => (
+                lode::keyslots::change_password(&path, &creds, Some(i), pw, None, &opts),
+                "Password changed. Copies of the archive made before still open with the old one.",
+            ),
+        };
+        if let Err(e) = r {
+            return err_outcome(e);
+        }
+        match open_now(path, &creds) {
+            Outcome::Opened(opened) => Outcome::Rewritten { opened, message: message.into() },
+            other => other,
+        }
+    })
+    .waiting("Reading the archive…")
+}
+
 /// Remove the versions `remove` (if any) and, with `compact`, rewrite the
 /// archive without the data no version uses. The archive is reopened with the
 /// same credentials afterwards.

@@ -337,6 +337,17 @@ pub struct CompactSummary {
 /// in full, and compared generation by generation with the old one before
 /// it replaces it, so a failure at any point leaves the original untouched.
 pub fn compact(path: &Path, creds: &[Credential], opts: &WriteOptions) -> Result<CompactSummary> {
+    rewrite(path, creds, opts, None)
+}
+
+/// [`compact`], writing `header` (the same archive id and data key, other key
+/// slots) instead of the current header. Used to change key slots.
+pub(crate) fn rewrite(
+    path: &Path,
+    creds: &[Credential],
+    opts: &WriteOptions,
+    header: Option<crate::format::Header>,
+) -> Result<CompactSummary> {
     let original = OpenOptions::new().read(true).write(true).open(path).at(path)?;
     // Hold the lock until the new file has replaced this one.
     lock_exclusive(&original).at(path)?;
@@ -388,7 +399,14 @@ pub fn compact(path: &Path, creds: &[Credential], opts: &WriteOptions) -> Result
     };
     let tmp = crate::tmp::NamedTempFile::new_in(&dir, ".lode-compact-").at(&dir)?;
     let mut file = tmp.as_file().try_clone()?;
-    let header_bytes = archive.header().encode();
+    let header = header.unwrap_or_else(|| archive.header().clone());
+    if header.archive_id != archive.header().archive_id || header.encrypted() != archive.header().encrypted() {
+        return Err(Error::InvalidArgument("a rewrite keeps the archive id and its encryption".into()));
+    }
+    let header_bytes = header.encode();
+    if header_bytes.len() > crate::format::MAX_HEADER_LEN {
+        return Err(Error::InvalidArgument("too many key slots for the archive header".into()));
+    }
     file.write_all(&header_bytes)?;
     let sink: Box<dyn Write + Send> = Box::new(BufWriter::with_capacity(8 << 20, file.try_clone()?));
     let latest = gens.last().map_or(1, |g| g.number);
@@ -480,7 +498,11 @@ pub fn compact(path: &Path, creds: &[Credential], opts: &WriteOptions) -> Result
     // Read the new archive back: every record must verify, and every
     // generation must show the same entries with the same contents.
     stage(opts, Stage::Checking, end);
-    let fresh = Archive::open(tmp.path(), creds)?;
+    // Opened with the data key: the key slots may have changed.
+    let fresh = Archive::open(tmp.path(), &archive.credentials())?;
+    if fresh.header() != &header {
+        return Err(Error::corrupt("the new header did not read back; the original is unchanged"));
+    }
     let report = crate::verify::verify(&fresh, opts.progress.as_ref().map(|p| &p.stage_done))?;
     if !report.ok() {
         return Err(Error::corrupt("the compacted archive did not verify; the original is unchanged"));

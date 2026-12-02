@@ -164,6 +164,10 @@ Reed–Solomon parity over GF(2¹⁶) with an additive FFT (O(n log n); `crates/
 
 * Per-archive random data key, wrapped in password (Argon2id, default 256 MiB, t=3, p=4)
   and/or X25519 slots, like LUKS key slots. Adding recipients never weakens other slots.
+  Slots can be added, removed or changed later (`lode key`). The data key stays the same, so
+  data records are untouched, but the archive is rewritten as `compact` does: every append
+  left a header copy with the slots of its time, and a removed password must not survive
+  in one of them.
 * SSH ed25519 keys are converted to X25519 (as `age` does), so an archive can be locked to
   a key people already have; the OpenSSH private key file, with its passphrase, opens it.
 * Sub-keys via BLAKE3 `derive_key` with distinct contexts: record encryption, chunk ids,

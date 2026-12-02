@@ -31,7 +31,15 @@ number, documented in [docs/FORMAT.md](docs/FORMAT.md).
   `lode prune --compact` does both.
 - Desktop app: **Manage versions…** next to the version switcher removes versions and frees
   their space, or compacts.
-- Library: `prune::{plan, prune, compact}`, `recovery::ppm`, `reader::Archive::credentials`.
+- `lode key list|add|remove|passwd` changes what opens an encrypted archive after it was
+  created: add a password or a public key (`-R`, Lode or SSH), remove a slot, change a
+  password. It refuses to remove the last slot, and (unless `--force`) one whose removal
+  would lock out the key you are using. The archive is rewritten and verified, so a removed
+  password leaves no trace in old header copies; the contents and the data key stay the
+  same. Copies made before still open with the old password (see SECURITY.md).
+- Desktop app: **Keys…** in the archive browser does the same.
+- Library: `prune::{plan, prune, compact}`, `keyslots`, `recovery::ppm`,
+  `reader::Archive::credentials`.
 
 ### Fixed
 - `lode repair` could make damage permanent. When the damage also hit the same part of

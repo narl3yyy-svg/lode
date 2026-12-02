@@ -280,6 +280,11 @@ impl Archive {
         })
     }
 
+    /// The data key of an encrypted archive.
+    pub(crate) fn data_key(&self) -> Option<&DataKey> {
+        self.data_key.as_ref()
+    }
+
     /// Credentials that open this archive again: its data key if it is
     /// encrypted, none otherwise. For rewriting an open archive (prune,
     /// compact) without asking for the password again.

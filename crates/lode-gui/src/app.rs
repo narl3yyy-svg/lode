@@ -102,6 +102,18 @@ enum Prompt {
         message: String,
         retry: RetryFn,
     },
+    /// Passwords and public keys of an encrypted archive.
+    Keys {
+        slots: Vec<lode::keyslots::SlotKind>,
+        pw1: Zeroizing<String>,
+        pw2: Zeroizing<String>,
+        pubkey: String,
+        /// Some(i): the password form replaces slot i instead of adding one.
+        change: Option<usize>,
+        /// A slot waiting for its removal to be confirmed.
+        confirm_remove: Option<usize>,
+        error: Option<String>,
+    },
     /// Remove versions and compact (next to the version switcher).
     Versions {
         /// (number, created, label, snapshot), oldest first.
@@ -1126,6 +1138,28 @@ impl LodeApp {
                         free_space: true,
                         confirm: true,
                     });
+                } else if std::env::var("LODE_SCENE").is_ok_and(|s| s == "keys") {
+                    VERSIONS.store(true, Ordering::SeqCst);
+                    let path = self.opened.as_ref().map(|o| o.path.clone()).expect("ready");
+                    let slots = lode::keyslots::list(&path, &[]).unwrap_or_default();
+                    self.prompt = Some(Prompt::Keys {
+                        slots: slots.into_iter().map(|s| s.kind).collect(),
+                        pw1: Zeroizing::new(String::new()),
+                        pw2: Zeroizing::new(String::new()),
+                        pubkey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIdnnSPJqdZ01tKWI4SQUC5/kfpCNhVJvZGKXoI++/uv"
+                            .into(),
+                        change: None,
+                        confirm_remove: Some(0),
+                        error: None,
+                    });
+                } else if let Ok(pw) = std::env::var("LODE_TEST_KEY_ADD") {
+                    VERSIONS.store(true, Ordering::SeqCst);
+                    let a = self.opened.as_ref().and_then(|o| o.archive.as_ref()).expect("ready");
+                    let slot = lode::keyslots::NewSlot::Password(
+                        Zeroizing::new(pw.into_bytes()),
+                        lode::crypto::KdfParams { m_kib: 8 * 1024, t: 1, p: 1 },
+                    );
+                    self.job = Some(jobs::keys(ctx, a, jobs::KeyOp::Add(slot)));
                 } else if let Some(n) = std::env::var("LODE_TEST_PRUNE").ok().and_then(|v| v.parse().ok()) {
                     VERSIONS.store(true, Ordering::SeqCst);
                     let a = self.opened.as_ref().and_then(|o| o.archive.as_ref()).expect("ready");
@@ -1690,6 +1724,24 @@ impl LodeApp {
                         }
                         Err(e) => self.fail(e.to_string()),
                     }
+                }
+            }
+            if encrypted
+                && foreign.is_none()
+                && theme::secondary(ui, "🔑 Keys…")
+                    .on_hover_text("Add, change or remove the passwords and keys that open this archive.")
+                    .clicked()
+            {
+                if let Ok(slots) = lode::keyslots::list(&path, &[]) {
+                    self.prompt = Some(Prompt::Keys {
+                        slots: slots.into_iter().map(|s| s.kind).collect(),
+                        pw1: Zeroizing::new(String::new()),
+                        pw2: Zeroizing::new(String::new()),
+                        pubkey: String::new(),
+                        change: None,
+                        confirm_remove: None,
+                        error: None,
+                    });
                 }
             }
             if foreign.is_none()
@@ -2289,6 +2341,117 @@ impl LodeApp {
                             app.job = Some(jobs::open_with_ssh(ctx, path, creds, locked, pass));
                         }));
                     }
+                });
+            }
+            Some(Prompt::Keys { slots, pw1, pw2, pubkey, change, confirm_remove, error }) => {
+                use lode::keyslots::{NewSlot, SlotKind};
+                egui::Modal::new(egui::Id::unique("keys")).frame(theme::modal_frame(ctx)).show(ctx, |ui| {
+                    ui.set_width(540.0);
+                    theme::h2(ui, "Passwords and keys");
+                    theme::muted(
+                        ui,
+                        "Any one of these opens the archive. Changes rewrite the archive and check it before \
+                         replacing the old file; its contents stay the same.",
+                    );
+                    ui.add_space(6.0);
+                    let only_one = slots.len() == 1;
+                    for (i, kind) in slots.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            let text = match kind {
+                                SlotKind::Password(k) => format!("🔒 Password · Argon2id {} MiB", k.m_kib / 1024),
+                                SlotKind::PublicKey => "🔑 Public key (Lode or SSH)".to_string(),
+                            };
+                            ui.label(RichText::new(text).size(14.0));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if *confirm_remove == Some(i) {
+                                    if theme::danger(ui, "Yes, remove").clicked() && !busy {
+                                        action = Some(Box::new(move |app, ctx| {
+                                            app.prompt = None;
+                                            if let Some(a) = app.opened.as_ref().and_then(|o| o.archive.as_ref()) {
+                                                app.job = Some(jobs::keys(ctx, a, jobs::KeyOp::Remove(i)));
+                                            }
+                                        }));
+                                    }
+                                } else if !only_one && theme::secondary(ui, "Remove").clicked() {
+                                    *confirm_remove = Some(i);
+                                }
+                                if matches!(kind, SlotKind::Password(_)) && theme::secondary(ui, "Change…").clicked()
+                                {
+                                    *change = Some(i);
+                                    *confirm_remove = None;
+                                }
+                            });
+                        });
+                    }
+                    if let Some(i) = *confirm_remove {
+                        ui.label(
+                            RichText::new(format!(
+                                "Remove slot {}? Make sure you can open the archive another way: with a password \
+                                 you know or a key you have.",
+                                i + 1
+                            ))
+                            .color(p.danger),
+                        );
+                    }
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(match change {
+                            Some(i) => format!("New password for slot {}", *i + 1),
+                            None => "Add a password".to_string(),
+                        })
+                        .strong(),
+                    );
+                    ui.add(egui::TextEdit::singleline(&mut **pw1).password(true).hint_text("Password"));
+                    ui.add(egui::TextEdit::singleline(&mut **pw2).password(true).hint_text("Repeat password"));
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Add a public key").strong());
+                    ui.add(
+                        egui::TextEdit::singleline(pubkey)
+                            .hint_text("ssh-ed25519 AAAA… or lodepk1…")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if let Some(e) = error.as_ref() {
+                        ui.label(RichText::new(e.as_str()).color(p.danger));
+                    }
+                    ui.add_space(8.0);
+                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                        let has_pw = !pw1.is_empty();
+                        let has_key = !pubkey.trim().is_empty();
+                        let label = if change.is_some() { "Change password" } else { "Add" };
+                        if theme::primary(ui, label, (has_pw || has_key) && !busy).clicked() {
+                            let op = if has_pw {
+                                if **pw1 != **pw2 {
+                                    *error = Some("The passwords do not match.".into());
+                                    None
+                                } else {
+                                    let pw = Zeroizing::new(pw1.as_bytes().to_vec());
+                                    Some(match *change {
+                                        Some(i) => jobs::KeyOp::Passwd(i, pw),
+                                        None => jobs::KeyOp::Add(NewSlot::Password(pw, Default::default())),
+                                    })
+                                }
+                            } else {
+                                match lode::crypto::PublicKey::parse(pubkey.trim()) {
+                                    Ok(k) => Some(jobs::KeyOp::Add(NewSlot::PublicKey(k))),
+                                    Err(e) => {
+                                        *error = Some(format!("That is not a public key: {}", short_err(e)));
+                                        None
+                                    }
+                                }
+                            };
+                            if let Some(op) = op {
+                                action = Some(Box::new(move |app, ctx| {
+                                    app.prompt = None;
+                                    if let Some(a) = app.opened.as_ref().and_then(|o| o.archive.as_ref()) {
+                                        app.job = Some(jobs::keys(ctx, a, op));
+                                    }
+                                }));
+                            }
+                        }
+                        if theme::secondary(ui, "Close").clicked() {
+                            action = Some(Box::new(|app, _| app.prompt = None));
+                        }
+                    });
                 });
             }
             Some(Prompt::Versions { versions, remove, free_space, confirm }) => {

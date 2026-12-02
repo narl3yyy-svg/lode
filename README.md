@@ -115,7 +115,8 @@ light theme that follows your system:
   a **New folder** button when choosing where to extract or save.
 * **Browse archives** like folders, search them, open a file with a double-click, extract
   everything or just a selection, switch between saved versions, remove old ones and free their
-  space (**Manage versions…**), and **Verify** or **Repair** with one click.
+  space (**Manage versions…**), change the passwords and keys of an encrypted archive
+  (**Keys…**), and **Verify** or **Repair** with one click.
 * **Right-click menu in Dolphin.** A **Lode** submenu offers
   *Compress here (.lode)*, *Compress with password…* and *Compress to…* on any files, and
   *Extract here*, *Extract to…*, *Open with Lode* and *Verify archive* on `.lode` files, and
@@ -285,6 +286,11 @@ lode keygen -o ~/.lode/backup.key     # prints the public key
 lode c -R lodepk1… nightly.lode /srv/data
 lode x -i ~/.lode/backup.key nightly.lode -C /restore
 
+# Change what opens an archive later (a laptop key, a new password)
+lode key add secret.lode -R ~/.ssh/id_ed25519.pub
+lode key passwd secret.lode
+lode key list secret.lode
+
 # Streams
 lode c - ./dir | ssh host 'cat > dir.lode'
 lode cat archive.lode path/in/archive.txt | less
@@ -308,6 +314,7 @@ Run `lode help <command>` for all options.
 | `cat` | | Write one file to stdout |
 | `mount` | | Read-only FUSE mount |
 | `keygen` | | Create an X25519 key pair (or use an SSH ed25519 key) |
+| `key` | | `list`, `add` (`--password`, `-R KEY`), `remove SLOT`, `passwd [SLOT]`: change what opens an encrypted archive |
 
 ## How it works
 

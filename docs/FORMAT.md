@@ -263,6 +263,12 @@ its X25519 (Montgomery) u-coordinate, and the secret is the first 32 bytes of
 SHA-512 of the Ed25519 seed, as in libsodium's `crypto_sign_ed25519_*_to_curve25519`.
 Such a slot is an ordinary type 2 slot; it does not record which key was used.
 
+Key slots may be added, removed or replaced after creation; `DK` never
+changes. The header and every header copy in the file carry the slots of
+the time they were written, so a writer that removes a slot rewrites the
+whole archive with one header copy (records may be copied unchanged, see
+section 9).
+
 Public keys are written as `lodepk1` + hex(key[32] ‖ checksum[4]), secret keys
 as `lodesk1` + hex(…), where checksum is the first 4 bytes of
 `H("lode key checksum" ‖ prefix ‖ key)`.

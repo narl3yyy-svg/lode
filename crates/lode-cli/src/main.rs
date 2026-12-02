@@ -46,6 +46,7 @@ enum Cmd {
     Append(AppendArgs),
     Prune(PruneArgs),
     Compact(CompactArgs),
+    Key(KeyCmdArgs),
     Info(InfoArgs),
     Verify(VerifyArgs),
     Repair(RepairArgs),
@@ -101,6 +102,18 @@ struct PruneArgs {
     retention: lode::prune::Retention,
     dry_run: bool,
     compact: bool,
+    keys: KeyArgs,
+}
+
+struct KeyCmdArgs {
+    action: String,
+    archive: PathBuf,
+    slot: Option<usize>,
+    add_password: bool,
+    new_password_file: Option<PathBuf>,
+    recipient: Vec<String>,
+    kdf_memory: Option<u32>,
+    force: bool,
     keys: KeyArgs,
 }
 
@@ -332,6 +345,33 @@ fn commands() -> Vec<Command> {
                     generations. The new archive is verified before it replaces the old one.",
             positionals: vec![pos("archive", true, false, "The archive")],
             options: with(vec![], key_options()),
+        },
+        Command {
+            name: "key",
+            aliases: &[],
+            about: "Manage the passwords and public keys of an encrypted archive: `list`, `add` (--password or \
+                    -R KEY), `remove SLOT`, `passwd [SLOT]`. Changes rewrite the archive (as `compact` does), \
+                    verified before it replaces the old file; the contents and the data key stay the same.",
+            positionals: vec![
+                pos("action", true, false, "list, add, remove or passwd"),
+                pos("archive", true, false, "The archive"),
+                pos("slot", false, false, "Slot number (from `lode key list`) for remove and passwd"),
+            ],
+            options: with(
+                vec![
+                    flag(None, "password", "add: add a password (asks for it)"),
+                    opt(None, "new-password-file", "FILE", "add, passwd: read the new password from FILE"),
+                    opt(
+                        Some('R'),
+                        "recipient",
+                        "PUBKEY",
+                        "add: a public key (lodepk1..., \"ssh-ed25519 AAAA...\", or a file holding them; repeatable)",
+                    ),
+                    opt(None, "kdf-memory", "MIB", "Argon2id memory cost of a new password in MiB (default 256)"),
+                    flag(Some('f'), "force", "remove: even if the key you gave would no longer open the archive"),
+                ],
+                key_options(),
+            ),
         },
         Command {
             name: "info",
@@ -601,6 +641,24 @@ fn parse_cli() -> Result<Option<(bool, Cmd)>> {
             })
         }
         "compact" => Cmd::Compact(CompactArgs { archive: path(&m, "archive"), keys: key_args(&m) }),
+        "key" => Cmd::Key(KeyCmdArgs {
+            action: m.positional("action").unwrap_or_default().to_string(),
+            archive: path(&m, "archive"),
+            // Slots are numbered from 1 for people (the library counts from 0).
+            slot: m
+                .positional("slot")
+                .map(|v| match v.parse::<usize>() {
+                    Ok(n) if n >= 1 => Ok(n - 1),
+                    _ => Err(anyhow!("invalid slot number '{v}' (slots are numbered from 1)")),
+                })
+                .transpose()?,
+            add_password: m.flag("password"),
+            new_password_file: m.value("new-password-file").map(PathBuf::from),
+            recipient: m.values("recipient").to_vec(),
+            kdf_memory: optional(&m, "kdf-memory")?,
+            force: m.flag("force"),
+            keys: key_args(&m),
+        }),
         "info" => Cmd::Info(InfoArgs { archive: path(&m, "archive"), keys: key_args(&m) }),
         "verify" => {
             Cmd::Verify(VerifyArgs { archive: path(&m, "archive"), physical: m.flag("physical"), keys: key_args(&m) })
@@ -922,6 +980,95 @@ fn cmd_prune(a: PruneArgs, quiet: bool, cancel: Arc<AtomicBool>) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn cmd_key(a: KeyCmdArgs, quiet: bool, cancel: Arc<AtomicBool>) -> Result<()> {
+    use lode::keyslots::{NewSlot, SlotKind};
+    let kdf = |mib: Option<u32>| -> Result<Option<KdfParams>> {
+        mib.map(|m| {
+            let k = KdfParams { m_kib: m.saturating_mul(1024), ..KdfParams::default() };
+            k.validate()?;
+            Ok(k)
+        })
+        .transpose()
+    };
+    let progress = Arc::new(Progress::default());
+    let opts = WriteOptions { cancel: Some(cancel), progress: Some(Arc::clone(&progress)), ..Default::default() };
+    let run = |what: &'static str, f: &dyn Fn() -> lode::Result<lode::prune::CompactSummary>| -> Result<()> {
+        let meter = (!quiet && io::stderr().is_terminal()).then(|| Meter::start(Arc::clone(&progress), what));
+        let r = f();
+        if let Some(m) = meter {
+            m.stop();
+        }
+        let s = r?;
+        if !quiet {
+            println!("Done. The archive was rewritten ({}) and verified.", human(s.bytes_after));
+        }
+        Ok(())
+    };
+    match a.action.as_str() {
+        "list" => {
+            // Only check which slots open when a key or password file was given.
+            let creds = if a.keys.identity.is_empty() && a.keys.password_file.is_none() {
+                Vec::new()
+            } else {
+                credentials(&a.archive, &a.keys)?
+            };
+            let slots = lode::keyslots::list(&a.archive, &creds)?;
+            if slots.is_empty() {
+                println!("{} is not encrypted: it has no key slots.", a.archive.display());
+            }
+            for s in &slots {
+                let kind = match &s.kind {
+                    SlotKind::Password(k) => {
+                        format!("password      Argon2id {} MiB, {} passes, {} lanes", k.m_kib / 1024, k.t, k.p)
+                    }
+                    SlotKind::PublicKey => "public key    (Lode or SSH ed25519; the key itself is not recorded)".into(),
+                };
+                let mark = if s.opens { "   <- opens with what you gave" } else { "" };
+                println!("  {}  {kind}{mark}", s.index + 1);
+            }
+            Ok(())
+        }
+        "add" => {
+            let mut new = Vec::new();
+            for r in &a.recipient {
+                new.extend(recipients(r)?.into_iter().map(NewSlot::PublicKey));
+            }
+            if a.add_password || a.new_password_file.is_some() {
+                let pw = new_password(&a.new_password_file)?;
+                new.push(NewSlot::Password(pw, kdf(a.kdf_memory)?.unwrap_or_default()));
+            }
+            if new.is_empty() {
+                bail!("give --password or -R KEY to add");
+            }
+            let creds = credentials(&a.archive, &a.keys)?;
+            run("Adding", &|| lode::keyslots::add(&a.archive, &creds, &new, &opts))
+        }
+        "remove" => {
+            let slot = a.slot.context("which slot? see `lode key list`")?;
+            let creds = credentials(&a.archive, &a.keys)?;
+            run("Removing", &|| lode::keyslots::remove(&a.archive, &creds, slot, &opts, a.force)).map_err(|e| {
+                anyhow!("{}", e.to_string().replace(&format!("slot {slot}"), &format!("slot {}", slot + 1)))
+            })?;
+            if !quiet {
+                eprintln!(
+                    "note: copies of the archive made before this still open with the removed key, and that key \
+                     can then read this one too (the data key is the same). See SECURITY.md."
+                );
+            }
+            Ok(())
+        }
+        "passwd" => {
+            let creds = credentials(&a.archive, &a.keys)?;
+            // Check the current credentials before asking for a new password.
+            Archive::open(&a.archive, &creds).with_context(|| format!("opening {}", a.archive.display()))?;
+            let pw = new_password(&a.new_password_file)?;
+            let k = kdf(a.kdf_memory)?;
+            run("Changing", &|| lode::keyslots::change_password(&a.archive, &creds, a.slot, pw.clone(), k, &opts))
+        }
+        other => bail!("unknown key action '{other}': use list, add, remove or passwd"),
+    }
 }
 
 fn cmd_compact(archive: &Path, keys: &KeyArgs, quiet: bool, cancel: Arc<AtomicBool>) -> Result<()> {
@@ -1477,6 +1624,7 @@ fn main() -> ExitCode {
         Cmd::List(a) => cmd_list(a).map(|_| ExitCode::SUCCESS),
         Cmd::Prune(a) => cmd_prune(a, quiet, cancel).map(|_| ExitCode::SUCCESS),
         Cmd::Compact(a) => cmd_compact(&a.archive, &a.keys, quiet, cancel).map(|_| ExitCode::SUCCESS),
+        Cmd::Key(a) => cmd_key(a, quiet, cancel).map(|_| ExitCode::SUCCESS),
         Cmd::Info(a) => cmd_info(a).map(|_| ExitCode::SUCCESS),
         Cmd::Verify(a) => cmd_verify(a, quiet),
         Cmd::Repair(a) => cmd_repair(a),
