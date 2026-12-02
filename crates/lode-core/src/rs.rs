@@ -474,17 +474,12 @@ mod tests {
 
     #[test]
     fn restores_any_lost_shards() {
-        let shapes: &[(usize, usize)] = if cfg!(miri) {
-            &[(1, 1), (3, 2), (4, 9), (17, 17)]
-        } else {
-            &[(1, 1), (3, 2), (5, 3), (10, 4), (4, 9), (60, 2), (9, 1), (17, 17), (2, 30), (100, 7)]
-        };
-        for &(k, m) in shapes {
+        for &(k, m) in &[(1, 1), (3, 2), (5, 3), (10, 4), (4, 9), (60, 2), (9, 1), (17, 17), (2, 30), (100, 7)] {
             let orig = shards(k, 128, (k * 1000 + m) as u64);
             let refs: Vec<&[u8]> = orig.iter().map(|s| s.as_slice()).collect();
             let rec = encode(k, m, &refs).unwrap();
             let mut r = crate::testrand::Rng::new(k as u64);
-            for _ in 0..if cfg!(miri) { 2 } else { 10 } {
+            for _ in 0..10 {
                 // Lose up to m shards in total.
                 let lost = (r.below(m as u64) + 1) as usize;
                 let mut gone = std::collections::BTreeSet::new();
