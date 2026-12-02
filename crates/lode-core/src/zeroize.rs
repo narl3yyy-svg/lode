@@ -12,10 +12,35 @@ pub trait Zeroize {
     fn zeroize(&mut self);
 }
 
-fn wipe(bytes: &mut [u8]) {
-    for b in bytes.iter_mut() {
-        // SAFETY: `b` is a valid, aligned, exclusive reference.
-        unsafe { std::ptr::write_volatile(b, 0) };
+/// Integer types that [`wipe`] can clear.
+pub trait Word: Copy + private::Sealed {
+    const ZERO: Self;
+}
+
+mod private {
+    pub trait Sealed {}
+    impl Sealed for u8 {}
+    impl Sealed for u32 {}
+    impl Sealed for u64 {}
+}
+
+impl Word for u8 {
+    const ZERO: Self = 0;
+}
+impl Word for u32 {
+    const ZERO: Self = 0;
+}
+impl Word for u64 {
+    const ZERO: Self = 0;
+}
+
+/// Overwrite `words` with zeros using volatile writes, which the compiler may
+/// not remove. The one place in Lode that clears secrets this way.
+pub fn wipe<T: Word>(words: &mut [T]) {
+    for w in words.iter_mut() {
+        // SAFETY: `w` comes from a `&mut [T]`, so it is valid for writes,
+        // aligned and not aliased; `T` is a plain integer.
+        unsafe { std::ptr::write_volatile(w, T::ZERO) };
     }
     compiler_fence(Ordering::SeqCst);
 }
@@ -35,12 +60,10 @@ impl<const N: usize> Zeroize for [u8; N] {
 impl Zeroize for Vec<u8> {
     /// Wipes the whole allocation (including spare capacity) and empties it.
     fn zeroize(&mut self) {
+        // Fill the spare capacity too (this never reallocates), wipe it all,
+        // then empty the vector.
         let cap = self.capacity();
-        // SAFETY: every byte up to the capacity is allocated; u8 has no
-        // invalid bit patterns, and the length is reset to 0 right after.
-        unsafe {
-            self.set_len(cap);
-        }
+        self.resize(cap, 0);
         wipe(self);
         self.clear();
     }
@@ -48,8 +71,10 @@ impl Zeroize for Vec<u8> {
 
 impl Zeroize for String {
     fn zeroize(&mut self) {
-        // SAFETY: an empty (all bytes removed) string is valid UTF-8.
-        unsafe { self.as_mut_vec() }.zeroize();
+        let mut bytes = std::mem::take(self).into_bytes();
+        bytes.zeroize();
+        // `bytes` is empty now (its allocation kept), so this cannot fail.
+        *self = String::from_utf8(bytes).unwrap_or_default();
     }
 }
 

@@ -227,10 +227,7 @@ pub fn x25519(scalar: &[u8; 32], u: &[u8; 32]) -> [u8; 32] {
     }
     Fe::cswap(&mut x2, &mut x3, swap);
     Fe::cswap(&mut z2, &mut z3, swap);
-    for b in k.iter_mut() {
-        // SAFETY: valid exclusive reference.
-        unsafe { std::ptr::write_volatile(b, 0) };
-    }
+    crate::zeroize::wipe(&mut k);
     x2.mul(z2.invert()).to_bytes()
 }
 
@@ -351,14 +348,20 @@ mod tests {
 
     #[test]
     fn rfc7748_iterated() {
-        // Section 5.2, after 1000 iterations.
+        // Section 5.2, after 1 and 1000 iterations (only 1 under Miri).
         let mut k = [0u8; 32];
         k[0] = 9;
         let mut u = k;
-        for _ in 0..1000 {
+        for i in 1..=1000 {
             let r = x25519(&k, &u);
             u = k;
             k = r;
+            if i == 1 {
+                assert_eq!(k, unhex("422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079"));
+                if cfg!(miri) {
+                    return;
+                }
+            }
         }
         assert_eq!(k, unhex("684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51"));
     }

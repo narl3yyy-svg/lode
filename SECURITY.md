@@ -21,6 +21,20 @@ archive without detection, and leaks of plaintext or metadata from encrypted arc
 beyond what `docs/FORMAT.md` documents (record count, types, sizes and the archive id are
 visible by design).
 
+## Untrusted input
+
+Every parser and decoder that reads archive data is fuzzed every night in CI
+(`fuzz/README.md` lists the targets): the record, catalog and index parsers, whole archives
+through open, verify and salvage, the zstd decoder (also against libzstd), the LCM
+decoder, the filters, the OpenSSH key parsers, Reed–Solomon, and repair of damaged
+archives, which must restore every byte whenever it reports success. Inputs that crash are
+kept as CI artifacts. The pure-Rust modules also run under Miri every night, which
+detects undefined behaviour and data races.
+
+`unsafe` code is limited to system calls, loading libarchive, SIMD and Argon2's shared lane
+memory. Every block states why it is sound, which the compiler and Clippy enforce; the
+desktop app forbids `unsafe` altogether.
+
 ## Cryptography
 
 Since 0.5, Lode uses its own implementations of the primitives it needs (BLAKE3, SHA-2,

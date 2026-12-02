@@ -23,8 +23,17 @@ Thank you for helping. A few guidelines keep the project reliable:
    build with `--features screenshot` and run with `LODE_SHOT=out.png` (and optionally
    `LODE_SCENE=wizard:N|settings|result|result:fail|dialog:save|dialog:newfolder|create:ssh|unlock:ssh`) to render a screen to a PNG;
    `LODE_HOVER=x,y` places the mouse there to check hover effects.
-6. **Fuzzing** (needs nightly): `cargo +nightly fuzz run <target>` in `fuzz/`.
-7. **Benchmarks**: changes to compression must report results from
+6. **Fuzzing** (needs nightly): `cargo +nightly fuzz run <target>` in `fuzz/` (targets
+   are listed in `fuzz/README.md`; CI runs each for 10 minutes every night).
+7. **`unsafe` code** needs a reason: system calls, the libarchive bridge, SIMD and the
+   Argon2 lane memory have one. Every block carries a `// SAFETY:` comment saying why it
+   is sound (enforced by `clippy::undocumented_unsafe_blocks`), and unsafe functions put
+   each unsafe operation in its own block (`unsafe_op_in_unsafe_fn`). The desktop app
+   forbids `unsafe` entirely. CI also runs the pure-Rust modules under Miri every
+   night (`scripts/miri.sh`), which detects undefined behaviour and data races in them.
+8. **Cryptography** changes must pass `scripts/ctgrind.sh` (constant time, needs
+   Valgrind); see SECURITY.md.
+9. **Benchmarks**: changes to compression must report results from
    `scripts/bench.sh` on representative data.
 
 Lode is licensed under GPL-3.0-or-later; contributions are accepted under the same

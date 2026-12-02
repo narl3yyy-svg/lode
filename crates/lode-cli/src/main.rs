@@ -1,5 +1,9 @@
 //! `lode` — command-line interface.
 
+// Every `unsafe` block states why it is sound, and unsafe functions spell out
+// each unsafe operation in its own block.
+#![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
+
 mod args;
 mod err;
 #[cfg(feature = "mount")]

@@ -146,7 +146,7 @@ mod tests {
     #[test]
     fn filters_roundtrip() {
         let mut r = crate::testrand::Rng::new(3);
-        for _ in 0..512 {
+        for _ in 0..if cfg!(miri) { 4 } else { 512 } {
             let data = r.bytes(4096, 256);
             for f in all_filters() {
                 let mut b = data.clone();
@@ -162,7 +162,7 @@ mod tests {
         // Data made almost entirely of E8/E9 opcodes with operands near the
         // 00/FF boundaries stresses the position-decision logic.
         let mut r = crate::testrand::Rng::new(4);
-        for case in 0..512 {
+        for case in 0..if cfg!(miri) { 32 } else { 512 } {
             let n = r.below(800);
             let mut data = Vec::new();
             for i in 0..n {

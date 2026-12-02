@@ -17,12 +17,16 @@ fn unhex(s: &str) -> Vec<u8> {
 
 /// (tcId, result, columns) for each test line.
 fn tests(text: &'static str) -> impl Iterator<Item = (u32, &'static str, Vec<&'static str>)> {
-    text.lines().filter(|l| !l.starts_with('#') && !l.is_empty()).map(|l| {
-        let mut cols = l.split(' ');
-        let id = cols.next().unwrap().parse().unwrap();
-        let result = cols.next().unwrap();
-        (id, result, cols.collect())
-    })
+    text.lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+        .map(|l| {
+            let mut cols = l.split(' ');
+            let id = cols.next().unwrap().parse().unwrap();
+            let result = cols.next().unwrap();
+            (id, result, cols.collect())
+        })
+        // Under Miri, every 16th vector (the counts below are then not checked).
+        .filter(|(id, _, _)| !cfg!(miri) || id % 16 == 1)
 }
 
 fn arr<const N: usize>(v: &[u8]) -> Option<[u8; N]> {
@@ -40,7 +44,9 @@ fn x25519_vectors() {
         assert_eq!(x25519::x25519(&arr(&k).unwrap(), &arr(&u).unwrap()).to_vec(), shared, "tcId {id}");
         n += 1;
     }
-    assert_eq!(n, 518);
+    if !cfg!(miri) {
+        assert_eq!(n, 518);
+    }
 }
 
 #[test]
@@ -69,7 +75,9 @@ fn xchacha20_poly1305_vectors() {
         }
         n += 1;
     }
-    assert_eq!(n, 315);
+    if !cfg!(miri) {
+        assert_eq!(n, 315);
+    }
 }
 
 #[test]
@@ -90,7 +98,9 @@ fn chacha20_poly1305_vectors() {
         assert_eq!(ok, result == "valid", "tcId {id}");
         n += 1;
     }
-    assert_eq!(n, 325);
+    if !cfg!(miri) {
+        assert_eq!(n, 325);
+    }
 }
 
 #[test]
@@ -119,8 +129,12 @@ fn aes_gcm_vectors() {
         }
         n += 1;
     }
-    assert_eq!(n + skipped, 316);
-    assert_eq!(n, 197, "AES-GCM vectors with a 96-bit IV and 128-bit tag");
+    if !cfg!(miri) {
+        assert_eq!(n + skipped, 316);
+    }
+    if !cfg!(miri) {
+        assert_eq!(n, 197, "AES-GCM vectors with a 96-bit IV and 128-bit tag");
+    }
 }
 
 #[test]
@@ -149,5 +163,7 @@ fn aes_cbc_vectors() {
         }
         n += 1;
     }
-    assert_eq!(n, 216);
+    if !cfg!(miri) {
+        assert_eq!(n, 216);
+    }
 }

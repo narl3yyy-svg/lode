@@ -247,6 +247,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "megabytes of data; no unsafe code (zstd:: and codec::filter:: run under Miri)")]
     fn every_class_roundtrips() {
         let t = text(600_000);
         let lens = [100_000u32, 200_000, 300_000];
@@ -258,6 +259,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "megabytes of data; no unsafe code (zstd:: and codec::filter:: run under Miri)")]
     fn lcm_blocks_still_decode() {
         let t = text(200_000);
         let tb = cm::table_bits_for(t.len());
@@ -269,6 +271,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "megabytes of data; no unsafe code (zstd:: and codec::filter:: run under Miri)")]
     fn noise_is_stored() {
         let n = noise(300_000);
         let e = check(&n, &[300_000], Class::Binary);

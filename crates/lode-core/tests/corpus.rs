@@ -610,6 +610,86 @@ fn old_recovery_data_repairs() {
     }
 }
 
+/// Damage that hits the same group of shard hashes in both table copies
+/// leaves those hashes unknown. Found by the `repair` fuzz target: repair
+/// then regenerated parity and hashes from unchecked (damaged) data and
+/// reported success, which made the damage permanent. Now unchecked data is
+/// compared with the stored parity first.
+#[test]
+fn unknown_hashes_never_bless_damage() {
+    let orig = fs::read(corpus().join("smallest.lode")).unwrap();
+    let n = orig.len();
+    let protected = u64::from_le_bytes(orig[n - 128 + 56..n - 128 + 64].try_into().unwrap()) as usize;
+    // Inside the padding of the first table group, in each table copy
+    // (FORMAT.md 8): both copies of the group fail their check.
+    let table1 = 31_610;
+    let table2 = 39_282;
+    assert!(protected < table1 && table1 < table2 && table2 + 37 < n);
+    let damage = |data: &mut Vec<u8>, with_data: bool| {
+        for b in &mut data[table1..table1 + 27] {
+            *b ^= 0x40;
+        }
+        for b in &mut data[table2..table2 + 37] {
+            *b = 0xFF;
+        }
+        if with_data {
+            for b in &mut data[3732..3732 + 27] {
+                *b = 59;
+            }
+        }
+    };
+    let dir = lode::tmp::tempdir().unwrap();
+    let p = dir.path().join("damaged.lode");
+
+    // Tables and a data shard: the data cannot be checked, so the stripe is
+    // reported as beyond repair and nothing is rewritten.
+    let mut data = orig.clone();
+    damage(&mut data, true);
+    fs::write(&p, &data).unwrap();
+    let f = fs::File::options().read(true).write(true).open(&p).unwrap();
+    let rep = lode::recovery::check(&f, true).unwrap();
+    assert!(!rep.fully_repairable() && !rep.metadata_repaired, "{rep:?}");
+    drop(f);
+    assert!(fs::read(&p).unwrap() == data, "repair changed a file it could not check");
+
+    // Tables only: the data agrees with the parity, so the tables are rebuilt
+    // and the file is exactly the original again.
+    let mut data = orig.clone();
+    damage(&mut data, false);
+    fs::write(&p, &data).unwrap();
+    let f = fs::File::options().read(true).write(true).open(&p).unwrap();
+    let rep = lode::recovery::check(&f, true).unwrap();
+    assert!(rep.fully_repairable() && rep.metadata_repaired, "{rep:?}");
+    drop(f);
+    assert!(fs::read(&p).unwrap() == orig, "repair did not restore the original bytes");
+}
+
+/// Both recovery header copies damaged (and a data shard): the layout is
+/// rebuilt from the trailer, and repair restores every byte. Found by the
+/// `repair` fuzz target, which saw "no recovery data" here before.
+#[test]
+fn both_recovery_headers_damaged() {
+    let orig = fs::read(corpus().join("smallest.lode")).unwrap();
+    let n = orig.len();
+    let protected = u64::from_le_bytes(orig[n - 128 + 56..n - 128 + 64].try_into().unwrap()) as usize;
+    let magic = b"\xF0LRCV\r\n\x00";
+    let second = (protected + 1..n).find(|&i| orig[i..].starts_with(magic)).unwrap();
+    assert!(orig[protected..].starts_with(magic));
+    let mut data = orig.clone();
+    for at in [protected, second] {
+        data[at..at + 8].fill(0); // the magic of both copies
+    }
+    data[5000] ^= 0x77; // and a data shard
+    let dir = lode::tmp::tempdir().unwrap();
+    let p = dir.path().join("damaged.lode");
+    fs::write(&p, &data).unwrap();
+    let f = fs::File::options().read(true).write(true).open(&p).unwrap();
+    let rep = lode::recovery::check(&f, true).unwrap();
+    assert!(rep.has_recovery && rep.fully_repairable() && rep.repaired_shards == 1, "{rep:?}");
+    drop(f);
+    assert!(fs::read(&p).unwrap() == orig, "repair did not restore the original bytes");
+}
+
 /// Frames from the reference zstd decode to exactly the original data.
 #[test]
 fn reference_zstd_frames_decode() {

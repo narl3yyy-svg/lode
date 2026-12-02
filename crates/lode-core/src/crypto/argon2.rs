@@ -110,8 +110,10 @@ impl Memory {
     /// # Safety
     /// No other thread may be writing block `i`.
     unsafe fn get(&self, i: usize) -> &Block {
-        debug_assert!(i < self.len);
-        &*self.ptr.add(i)
+        assert!(i < self.len);
+        // SAFETY: `i` is in bounds (checked) of the live allocation, and the
+        // caller guarantees no thread writes block `i` meanwhile.
+        unsafe { &*self.ptr.add(i) }
     }
 
     /// # Safety
@@ -119,8 +121,10 @@ impl Memory {
     /// the same time.
     #[allow(clippy::mut_from_ref)]
     unsafe fn get_mut(&self, i: usize) -> &mut Block {
-        debug_assert!(i < self.len);
-        &mut *self.ptr.add(i)
+        assert!(i < self.len);
+        // SAFETY: `i` is in bounds (checked) of the live allocation, and the
+        // caller guarantees this is the only access to block `i`.
+        unsafe { &mut *self.ptr.add(i) }
     }
 }
 
@@ -300,10 +304,7 @@ pub fn argon2id(
     blake2b_long(out, &[&fin_bytes]);
     fin_bytes.zeroize();
     for b in memory.iter_mut() {
-        for w in b.iter_mut() {
-            // SAFETY: valid exclusive reference.
-            unsafe { std::ptr::write_volatile(w, 0) };
-        }
+        crate::zeroize::wipe(b);
     }
 }
 

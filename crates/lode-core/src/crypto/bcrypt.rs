@@ -14,9 +14,9 @@ struct Blowfish {
 
 impl Drop for Blowfish {
     fn drop(&mut self) {
-        for w in self.p.iter_mut().chain(self.s.iter_mut().flatten()) {
-            // SAFETY: valid exclusive reference.
-            unsafe { std::ptr::write_volatile(w, 0) };
+        crate::zeroize::wipe(&mut self.p);
+        for s in self.s.iter_mut() {
+            crate::zeroize::wipe(s);
         }
     }
 }
@@ -183,6 +183,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "minutes under Miri; no unsafe code, and fuzzed against bcrypt-pbkdf")]
     fn known_answers() {
         // From the test suite of the bcrypt-pbkdf crate / OpenBSD.
         let mut out = [0u8; 32];

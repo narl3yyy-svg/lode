@@ -19,13 +19,40 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --release -p lode-core --test ct_timing -- --ignored --test-threads=1 --nocapture
 
+  miri:
+    name: Miri (undefined behaviour in the pure-Rust modules)
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly --profile minimal --component miri,rust-src
+      - uses: Swatinem/rust-cache@v2
+      - run: scripts/miri.sh
+
   fuzz:
     name: Fuzz ${{ matrix.target }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        target: [crypto_aead, crypto_x25519, crypto_aes, crypto_hash, crypto_kdf]
+        target:
+          # Parsers and decoders of untrusted input
+          - metadata
+          - blocks
+          - archive
+          - zstd
+          - lcm
+          - filters
+          - ssh
+          # Recovery data
+          - rs
+          - repair
+          # Differential: Lode's cryptography against RustCrypto
+          - crypto_aead
+          - crypto_x25519
+          - crypto_aes
+          - crypto_hash
+          - crypto_kdf
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install nightly --profile minimal

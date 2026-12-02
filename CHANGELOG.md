@@ -20,8 +20,27 @@ number, documented in [docs/FORMAT.md](docs/FORMAT.md).
   RustCrypto crates. The fuzzer and timing tests run every night. Lode itself still has
   no dependencies. See SECURITY.md.
 
+### Fixed
+- `lode repair` could make damage permanent. When the damage also hit the same part of
+  both copies of the recovery table, the data it describes could not be checked, yet
+  repair rebuilt the recovery data from it and reported success. Such data is now first
+  compared with the stored parity; when that is not possible, repair reports the part as
+  beyond repair and changes nothing. `lode verify` always caught the damage itself.
+- `lode repair` found no recovery data when both copies of the recovery header were
+  damaged. It now rebuilds the header from the archive's trailer and repairs as usual.
+  Both problems were found by the new `repair` fuzz target.
+
 ### Changed
 - SECURITY.md lists 0.6.x as the supported version.
+- Fuzzing runs every night in CI: every target for 10 minutes, keeping its corpus. New
+  targets cover the zstd decoder (also against libzstd in both directions), the LCM
+  decoder, the filters, the OpenSSH key parsers, Reed–Solomon, and repair of damaged
+  archives.
+- Miri checks the pure-Rust modules every night (`scripts/miri.sh`).
+- Fewer `unsafe` blocks (the secret wipes share one helper; the `Vec`, `String` and
+  FUSE code needs none), every remaining one documented, enforced by
+  `unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks`. The desktop app
+  forbids `unsafe`.
 - Library: `crypto::ct` (constant-time helpers). `aes::Aes::gcm_open` takes the
   associated data.
 

@@ -26,6 +26,8 @@ ctr = "0.9"
 curve25519-dalek = "4"
 sha2 = "0.10"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
+# The reference zstd library (C), for the zstd target.
+zstd = "0.13"
 
 [[bin]]
 name = "metadata"
@@ -79,6 +81,48 @@ bench = false
 [[bin]]
 name = "crypto_kdf"
 path = "fuzz_targets/crypto_kdf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "zstd"
+path = "fuzz_targets/zstd.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rs"
+path = "fuzz_targets/rs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "repair"
+path = "fuzz_targets/repair.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ssh"
+path = "fuzz_targets/ssh.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lcm"
+path = "fuzz_targets/lcm.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "filters"
+path = "fuzz_targets/filters.rs"
 test = false
 doc = false
 bench = false

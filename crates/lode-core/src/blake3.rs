@@ -291,147 +291,183 @@ mod avx2 {
 
     #[inline(always)]
     unsafe fn add(a: __m256i, b: __m256i) -> __m256i {
-        _mm256_add_epi32(a, b)
+        // SAFETY: the AVX2 intrinsics need only AVX2 support, which
+        // `hash8_chunks` (the only caller) requires of its own caller.
+        unsafe { _mm256_add_epi32(a, b) }
     }
 
     #[inline(always)]
     unsafe fn xor(a: __m256i, b: __m256i) -> __m256i {
-        _mm256_xor_si256(a, b)
+        // SAFETY: the AVX2 intrinsics need only AVX2 support, which
+        // `hash8_chunks` (the only caller) requires of its own caller.
+        unsafe { _mm256_xor_si256(a, b) }
     }
 
     #[inline(always)]
     unsafe fn rot16(x: __m256i) -> __m256i {
-        let m = _mm256_set_epi8(
-            13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2, 13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2,
-        );
-        _mm256_shuffle_epi8(x, m)
+        // SAFETY: the AVX2 intrinsics need only AVX2 support, which
+        // `hash8_chunks` (the only caller) requires of its own caller.
+        unsafe {
+            let m = _mm256_set_epi8(
+                13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2, 13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0,
+                3, 2,
+            );
+            _mm256_shuffle_epi8(x, m)
+        }
     }
 
     #[inline(always)]
     unsafe fn rot8(x: __m256i) -> __m256i {
-        let m = _mm256_set_epi8(
-            12, 15, 14, 13, 8, 11, 10, 9, 4, 7, 6, 5, 0, 3, 2, 1, 12, 15, 14, 13, 8, 11, 10, 9, 4, 7, 6, 5, 0, 3, 2, 1,
-        );
-        _mm256_shuffle_epi8(x, m)
+        // SAFETY: the AVX2 intrinsics need only AVX2 support, which
+        // `hash8_chunks` (the only caller) requires of its own caller.
+        unsafe {
+            let m = _mm256_set_epi8(
+                12, 15, 14, 13, 8, 11, 10, 9, 4, 7, 6, 5, 0, 3, 2, 1, 12, 15, 14, 13, 8, 11, 10, 9, 4, 7, 6, 5, 0, 3,
+                2, 1,
+            );
+            _mm256_shuffle_epi8(x, m)
+        }
     }
 
     #[inline(always)]
     unsafe fn rot12(x: __m256i) -> __m256i {
-        _mm256_or_si256(_mm256_srli_epi32(x, 12), _mm256_slli_epi32(x, 20))
+        // SAFETY: the AVX2 intrinsics need only AVX2 support, which
+        // `hash8_chunks` (the only caller) requires of its own caller.
+        unsafe { _mm256_or_si256(_mm256_srli_epi32(x, 12), _mm256_slli_epi32(x, 20)) }
     }
 
     #[inline(always)]
     unsafe fn rot7(x: __m256i) -> __m256i {
-        _mm256_or_si256(_mm256_srli_epi32(x, 7), _mm256_slli_epi32(x, 25))
+        // SAFETY: the AVX2 intrinsics need only AVX2 support, which
+        // `hash8_chunks` (the only caller) requires of its own caller.
+        unsafe { _mm256_or_si256(_mm256_srli_epi32(x, 7), _mm256_slli_epi32(x, 25)) }
     }
 
     #[inline(always)]
     unsafe fn g(v: &mut [__m256i; 16], a: usize, b: usize, c: usize, d: usize, x: __m256i, y: __m256i) {
-        v[a] = add(add(v[a], v[b]), x);
-        v[d] = rot16(xor(v[d], v[a]));
-        v[c] = add(v[c], v[d]);
-        v[b] = rot12(xor(v[b], v[c]));
-        v[a] = add(add(v[a], v[b]), y);
-        v[d] = rot8(xor(v[d], v[a]));
-        v[c] = add(v[c], v[d]);
-        v[b] = rot7(xor(v[b], v[c]));
+        // SAFETY: the AVX2 intrinsics need only AVX2 support, which
+        // `hash8_chunks` (the only caller) requires of its own caller.
+        unsafe {
+            v[a] = add(add(v[a], v[b]), x);
+            v[d] = rot16(xor(v[d], v[a]));
+            v[c] = add(v[c], v[d]);
+            v[b] = rot12(xor(v[b], v[c]));
+            v[a] = add(add(v[a], v[b]), y);
+            v[d] = rot8(xor(v[d], v[a]));
+            v[c] = add(v[c], v[d]);
+            v[b] = rot7(xor(v[b], v[c]));
+        }
     }
 
     /// Transpose an 8x8 matrix of 32-bit words held in eight registers.
     #[inline(always)]
     unsafe fn transpose(r: &mut [__m256i; 8]) {
-        let t0 = _mm256_unpacklo_epi32(r[0], r[1]);
-        let t1 = _mm256_unpackhi_epi32(r[0], r[1]);
-        let t2 = _mm256_unpacklo_epi32(r[2], r[3]);
-        let t3 = _mm256_unpackhi_epi32(r[2], r[3]);
-        let t4 = _mm256_unpacklo_epi32(r[4], r[5]);
-        let t5 = _mm256_unpackhi_epi32(r[4], r[5]);
-        let t6 = _mm256_unpacklo_epi32(r[6], r[7]);
-        let t7 = _mm256_unpackhi_epi32(r[6], r[7]);
-        let u0 = _mm256_unpacklo_epi64(t0, t2);
-        let u1 = _mm256_unpackhi_epi64(t0, t2);
-        let u2 = _mm256_unpacklo_epi64(t1, t3);
-        let u3 = _mm256_unpackhi_epi64(t1, t3);
-        let u4 = _mm256_unpacklo_epi64(t4, t6);
-        let u5 = _mm256_unpackhi_epi64(t4, t6);
-        let u6 = _mm256_unpacklo_epi64(t5, t7);
-        let u7 = _mm256_unpackhi_epi64(t5, t7);
-        r[0] = _mm256_permute2x128_si256(u0, u4, 0x20);
-        r[1] = _mm256_permute2x128_si256(u1, u5, 0x20);
-        r[2] = _mm256_permute2x128_si256(u2, u6, 0x20);
-        r[3] = _mm256_permute2x128_si256(u3, u7, 0x20);
-        r[4] = _mm256_permute2x128_si256(u0, u4, 0x31);
-        r[5] = _mm256_permute2x128_si256(u1, u5, 0x31);
-        r[6] = _mm256_permute2x128_si256(u2, u6, 0x31);
-        r[7] = _mm256_permute2x128_si256(u3, u7, 0x31);
+        // SAFETY: the AVX2 intrinsics need only AVX2 support, which
+        // `hash8_chunks` (the only caller) requires of its own caller.
+        unsafe {
+            let t0 = _mm256_unpacklo_epi32(r[0], r[1]);
+            let t1 = _mm256_unpackhi_epi32(r[0], r[1]);
+            let t2 = _mm256_unpacklo_epi32(r[2], r[3]);
+            let t3 = _mm256_unpackhi_epi32(r[2], r[3]);
+            let t4 = _mm256_unpacklo_epi32(r[4], r[5]);
+            let t5 = _mm256_unpackhi_epi32(r[4], r[5]);
+            let t6 = _mm256_unpacklo_epi32(r[6], r[7]);
+            let t7 = _mm256_unpackhi_epi32(r[6], r[7]);
+            let u0 = _mm256_unpacklo_epi64(t0, t2);
+            let u1 = _mm256_unpackhi_epi64(t0, t2);
+            let u2 = _mm256_unpacklo_epi64(t1, t3);
+            let u3 = _mm256_unpackhi_epi64(t1, t3);
+            let u4 = _mm256_unpacklo_epi64(t4, t6);
+            let u5 = _mm256_unpackhi_epi64(t4, t6);
+            let u6 = _mm256_unpacklo_epi64(t5, t7);
+            let u7 = _mm256_unpackhi_epi64(t5, t7);
+            r[0] = _mm256_permute2x128_si256(u0, u4, 0x20);
+            r[1] = _mm256_permute2x128_si256(u1, u5, 0x20);
+            r[2] = _mm256_permute2x128_si256(u2, u6, 0x20);
+            r[3] = _mm256_permute2x128_si256(u3, u7, 0x20);
+            r[4] = _mm256_permute2x128_si256(u0, u4, 0x31);
+            r[5] = _mm256_permute2x128_si256(u1, u5, 0x31);
+            r[6] = _mm256_permute2x128_si256(u2, u6, 0x31);
+            r[7] = _mm256_permute2x128_si256(u3, u7, 0x31);
+        }
     }
 
     /// Chaining values of eight whole chunks with counters `counter..+8`.
+    ///
+    /// # Safety
+    /// The CPU must support AVX2 (check with [`available`]).
     #[target_feature(enable = "avx2")]
     pub unsafe fn hash8_chunks(chunks: &[&[u8]; 8], key: &[u32; 8], counter: u64, flags: u32) -> [[u32; 8]; 8] {
         for c in chunks {
             assert_eq!(c.len(), CHUNK_LEN);
         }
-        let mut h: [__m256i; 8] = std::array::from_fn(|i| _mm256_set1_epi32(key[i] as i32));
-        let lo: [i32; 8] = std::array::from_fn(|j| (counter + j as u64) as u32 as i32);
-        let hi: [i32; 8] = std::array::from_fn(|j| ((counter + j as u64) >> 32) as u32 as i32);
-        let ctr_lo = _mm256_loadu_si256(lo.as_ptr().cast());
-        let ctr_hi = _mm256_loadu_si256(hi.as_ptr().cast());
-        let block_len = _mm256_set1_epi32(BLOCK_LEN as i32);
-        for b in 0..CHUNK_LEN / BLOCK_LEN {
-            let off = b * BLOCK_LEN;
-            // Message words: lane j holds word i of chunk j's block.
-            let mut m0: [__m256i; 8] = std::array::from_fn(|j| _mm256_loadu_si256(chunks[j][off..].as_ptr().cast()));
-            let mut m1: [__m256i; 8] =
-                std::array::from_fn(|j| _mm256_loadu_si256(chunks[j][off + 32..].as_ptr().cast()));
-            transpose(&mut m0);
-            transpose(&mut m1);
-            let m: [__m256i; 16] = std::array::from_fn(|i| if i < 8 { m0[i] } else { m1[i - 8] });
-            let mut f = flags;
-            if b == 0 {
-                f |= CHUNK_START;
+        // SAFETY: AVX2 is available (this function's contract). Every load
+        // reads 32 bytes at `off` or `off + 32` of a chunk of CHUNK_LEN bytes
+        // (asserted above) with `off + 64 <= CHUNK_LEN`, or from an
+        // `[i32; 8]`; the store writes 32 bytes into an `[u32; 8]`.
+        unsafe {
+            let mut h: [__m256i; 8] = std::array::from_fn(|i| _mm256_set1_epi32(key[i] as i32));
+            let lo: [i32; 8] = std::array::from_fn(|j| (counter + j as u64) as u32 as i32);
+            let hi: [i32; 8] = std::array::from_fn(|j| ((counter + j as u64) >> 32) as u32 as i32);
+            let ctr_lo = _mm256_loadu_si256(lo.as_ptr().cast());
+            let ctr_hi = _mm256_loadu_si256(hi.as_ptr().cast());
+            let block_len = _mm256_set1_epi32(BLOCK_LEN as i32);
+            for b in 0..CHUNK_LEN / BLOCK_LEN {
+                let off = b * BLOCK_LEN;
+                // Message words: lane j holds word i of chunk j's block.
+                let mut m0: [__m256i; 8] =
+                    std::array::from_fn(|j| _mm256_loadu_si256(chunks[j][off..].as_ptr().cast()));
+                let mut m1: [__m256i; 8] =
+                    std::array::from_fn(|j| _mm256_loadu_si256(chunks[j][off + 32..].as_ptr().cast()));
+                transpose(&mut m0);
+                transpose(&mut m1);
+                let m: [__m256i; 16] = std::array::from_fn(|i| if i < 8 { m0[i] } else { m1[i - 8] });
+                let mut f = flags;
+                if b == 0 {
+                    f |= CHUNK_START;
+                }
+                if b == CHUNK_LEN / BLOCK_LEN - 1 {
+                    f |= CHUNK_END;
+                }
+                let mut v = [
+                    h[0],
+                    h[1],
+                    h[2],
+                    h[3],
+                    h[4],
+                    h[5],
+                    h[6],
+                    h[7],
+                    _mm256_set1_epi32(IV[0] as i32),
+                    _mm256_set1_epi32(IV[1] as i32),
+                    _mm256_set1_epi32(IV[2] as i32),
+                    _mm256_set1_epi32(IV[3] as i32),
+                    ctr_lo,
+                    ctr_hi,
+                    block_len,
+                    _mm256_set1_epi32(f as i32),
+                ];
+                for s in &SCHEDULE {
+                    g(&mut v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
+                    g(&mut v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
+                    g(&mut v, 2, 6, 10, 14, m[s[4]], m[s[5]]);
+                    g(&mut v, 3, 7, 11, 15, m[s[6]], m[s[7]]);
+                    g(&mut v, 0, 5, 10, 15, m[s[8]], m[s[9]]);
+                    g(&mut v, 1, 6, 11, 12, m[s[10]], m[s[11]]);
+                    g(&mut v, 2, 7, 8, 13, m[s[12]], m[s[13]]);
+                    g(&mut v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
+                }
+                for i in 0..8 {
+                    h[i] = xor(v[i], v[i + 8]);
+                }
             }
-            if b == CHUNK_LEN / BLOCK_LEN - 1 {
-                f |= CHUNK_END;
+            transpose(&mut h);
+            let mut out = [[0u32; 8]; 8];
+            for (j, o) in out.iter_mut().enumerate() {
+                _mm256_storeu_si256(o.as_mut_ptr().cast(), h[j]);
             }
-            let mut v = [
-                h[0],
-                h[1],
-                h[2],
-                h[3],
-                h[4],
-                h[5],
-                h[6],
-                h[7],
-                _mm256_set1_epi32(IV[0] as i32),
-                _mm256_set1_epi32(IV[1] as i32),
-                _mm256_set1_epi32(IV[2] as i32),
-                _mm256_set1_epi32(IV[3] as i32),
-                ctr_lo,
-                ctr_hi,
-                block_len,
-                _mm256_set1_epi32(f as i32),
-            ];
-            for s in &SCHEDULE {
-                g(&mut v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
-                g(&mut v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
-                g(&mut v, 2, 6, 10, 14, m[s[4]], m[s[5]]);
-                g(&mut v, 3, 7, 11, 15, m[s[6]], m[s[7]]);
-                g(&mut v, 0, 5, 10, 15, m[s[8]], m[s[9]]);
-                g(&mut v, 1, 6, 11, 12, m[s[10]], m[s[11]]);
-                g(&mut v, 2, 7, 8, 13, m[s[12]], m[s[13]]);
-                g(&mut v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
-            }
-            for i in 0..8 {
-                h[i] = xor(v[i], v[i + 8]);
-            }
+            out
         }
-        transpose(&mut h);
-        let mut out = [[0u32; 8]; 8];
-        for (j, o) in out.iter_mut().enumerate() {
-            _mm256_storeu_si256(o.as_mut_ptr().cast(), h[j]);
-        }
-        out
     }
 }
 
@@ -609,7 +645,9 @@ mod tests {
     fn official_vectors() {
         let key = b"whats the Elvish word for friend";
         let ctx = "BLAKE3 2019-12-27 16:29:52 test vectors context";
-        for (n, h, k, d) in super::vectors::OFFICIAL {
+        // Under Miri, the lengths up to eight chunks (every tree shape up to
+        // three levels) are enough and much faster.
+        for (n, h, k, d) in super::vectors::OFFICIAL.iter().filter(|v| !cfg!(miri) || v.0 <= 8 * 1024 + 1) {
             let data = input(*n);
             assert_eq!(hex(hash(&data).as_bytes()), *h, "hash {n}");
             assert_eq!(hex(keyed_hash(key, &data).as_bytes()), *k, "keyed {n}");
@@ -635,10 +673,13 @@ mod tests {
 
     #[test]
     fn incremental_and_parallel_agree() {
-        let data = input(3 * 1024 * 1024 + 777);
+        let len = if cfg!(miri) { 20 * 1024 + 777 } else { 3 * 1024 * 1024 + 777 };
+        let data = input(len);
         let one = hash(&data);
         assert_eq!(Hasher::new().update_parallel(&data).finalize(), one);
-        for split in [1, 63, 64, 65, 1023, 1024, 1025, 4096, 70_000, 1 << 20] {
+        let splits: &[usize] =
+            if cfg!(miri) { &[1, 64, 1025, 8192] } else { &[1, 63, 64, 65, 1023, 1024, 1025, 4096, 70_000, 1 << 20] };
+        for &split in splits {
             let mut h = Hasher::new();
             h.update(&data[..split]).update(&data[split..]);
             assert_eq!(h.finalize(), one, "split {split}");

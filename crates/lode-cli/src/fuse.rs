@@ -177,7 +177,7 @@ fn receive_fd(sock: &OwnedFd) -> io::Result<File> {
         break;
     }
     // struct cmsghdr { size_t len; int level; int type; unsigned char data[]; }
-    let bytes: &[u8] = unsafe { std::slice::from_raw_parts(control.as_ptr().cast(), 64) };
+    let bytes: Vec<u8> = control.iter().flat_map(|w| w.to_ne_bytes()).collect();
     let len = usize::from_ne_bytes(bytes[0..8].try_into().unwrap());
     let level = i32::from_ne_bytes(bytes[8..12].try_into().unwrap());
     let kind = i32::from_ne_bytes(bytes[12..16].try_into().unwrap());

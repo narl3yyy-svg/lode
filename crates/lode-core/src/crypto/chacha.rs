@@ -48,10 +48,7 @@ pub struct ChaCha20 {
 
 impl Drop for ChaCha20 {
     fn drop(&mut self) {
-        for w in self.state.iter_mut() {
-            // SAFETY: valid exclusive reference.
-            unsafe { std::ptr::write_volatile(w, 0) };
-        }
+        crate::zeroize::wipe(&mut self.state);
     }
 }
 
@@ -118,10 +115,7 @@ trait ZeroWords {
 
 impl ZeroWords for [u32; 16] {
     fn zeroize_words(&mut self) {
-        for w in self.iter_mut() {
-            // SAFETY: valid exclusive reference.
-            unsafe { std::ptr::write_volatile(w, 0) };
-        }
+        crate::zeroize::wipe(self);
     }
 }
 

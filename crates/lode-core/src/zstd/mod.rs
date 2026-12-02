@@ -93,6 +93,7 @@ mod against_reference {
     /// exactly (skipped when the `zstd` command is not installed; the golden
     /// corpus always runs).
     #[test]
+    #[cfg_attr(miri, ignore = "runs the zstd command")]
     fn decodes_reference_frames() {
         for data in super::test_inputs() {
             for level in ["-1", "-3", "-9", "-12", "-19", "--ultra -22", "-19 --long=27"] {
@@ -109,6 +110,7 @@ mod against_reference {
 
     /// The reference implementation reads Lode's frames.
     #[test]
+    #[cfg_attr(miri, ignore = "runs the zstd command")]
     fn reference_decodes_our_frames() {
         for data in super::test_inputs() {
             for level in [1, 3, 9, 12, 19] {

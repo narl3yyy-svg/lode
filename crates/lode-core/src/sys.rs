@@ -677,8 +677,12 @@ impl Library {
     pub unsafe fn sym<T: Copy>(&self, name: &str) -> Option<T> {
         assert_eq!(std::mem::size_of::<T>(), std::mem::size_of::<*mut c_void>());
         let c = CString::new(name).ok()?;
-        let p = dlsym(self.0, c.as_ptr());
-        (!p.is_null()).then(|| std::mem::transmute_copy(&p))
+        // SAFETY: `self.0` is a handle from dlopen that stays open while
+        // `self` lives; the name is NUL-terminated.
+        let p = unsafe { dlsym(self.0, c.as_ptr()) };
+        // SAFETY: `T` is a function pointer of the symbol's signature (this
+        // function's contract), and has the size of a pointer (asserted).
+        (!p.is_null()).then(|| unsafe { std::mem::transmute_copy(&p) })
     }
 }
 

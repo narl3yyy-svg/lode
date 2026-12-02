@@ -364,8 +364,11 @@ impl RepairReport {
     }
 }
 
-/// Find the recovery header: via the final trailer, else by scanning.
+/// Find the recovery header: via the final trailer, else by scanning. If
+/// both header copies are damaged, rebuild the layout from the trailers.
 fn locate(file: &File, len: u64) -> Result<Option<(Layout, [u8; 16])>> {
+    // (protected length, recovery length, archive id) as the final trailer says.
+    let mut expected = None;
     if len >= TRAILER_LEN as u64 {
         let tb = read_at(file, len - TRAILER_LEN as u64, TRAILER_LEN)?;
         if let Ok(t) = Trailer::decode(&tb) {
@@ -379,9 +382,74 @@ fn locate(file: &File, len: u64) -> Result<Option<(Layout, [u8; 16])>> {
             if t.recovery_len == 0 {
                 return Ok(None);
             }
+            expected = Some((t.recovery_offset, t.recovery_len, t.archive_id));
         }
     }
-    // Scan backwards for either header copy.
+    if let Some(found) = scan_headers(file, len)? {
+        return Ok(Some(found));
+    }
+    // Both header copies are damaged. Without the final trailer, the trailer
+    // that ends the protected region still gives its length; the recovery
+    // data then fills the file up to the final trailer.
+    let expected = expected.or_else(|| {
+        let t = crate::reader::find_trailer(file, len, None).ok()?;
+        let rest = len.checked_sub(t.protected_len + TRAILER_LEN as u64)?;
+        (rest > 0).then_some((t.protected_len, rest, t.archive_id))
+    });
+    let Some((protected_len, recovery_len, id)) = expected else {
+        return Ok(None);
+    };
+    Ok(rebuild_layout(file, protected_len, recovery_len)?.map(|l| (l, id)))
+}
+
+/// The layout of recovery data of `recovery_len` bytes over `protected_len`
+/// bytes, when both headers are unreadable. Every redundancy setting (ppm)
+/// that gives this length gives the same shards and parity counts (each
+/// stripe's parity count grows with ppm, so equal totals mean equal counts),
+/// so any of them describes the data exactly; the one recorded in a damaged
+/// header copy is preferred so the rebuilt header matches the original. The
+/// result is used only if a group of its shard hash table checks out, which
+/// a wrong guess would not.
+fn rebuild_layout(file: &File, protected_len: u64, recovery_len: u64) -> Result<Option<Layout>> {
+    let len_for = |ppm: u32| Layout::new(protected_len, ppm).map(|l| l.recovery_len()).unwrap_or(u64::MAX);
+    // Smallest ppm whose recovery data is at least `recovery_len` bytes.
+    let (mut lo, mut hi) = (1u32, 500_000u32);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if len_for(mid) < recovery_len {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if len_for(lo) != recovery_len {
+        return Ok(None);
+    }
+    let mut layout = Layout::new(protected_len, lo)?;
+    // The ppm field of either damaged header copy, if it fits.
+    for at in [protected_len, layout.second_copy_offset()] {
+        let h = read_partial(file, at, HEADER_LEN as usize)?;
+        if let Some(b) = h.get(48..52) {
+            let ppm = u32::from_le_bytes(b.try_into().unwrap());
+            if let Ok(l) = Layout::new(protected_len, ppm) {
+                if l.recovery_len() == recovery_len {
+                    layout = l;
+                    break;
+                }
+            }
+        }
+    }
+    let tb = layout.table_bytes() as usize;
+    for at in [protected_len + HEADER_LEN, layout.second_copy_offset() + HEADER_LEN] {
+        if layout.decode_table(&read_partial(file, at, tb)?).iter().any(Option::is_some) {
+            return Ok(Some(layout));
+        }
+    }
+    Ok(None)
+}
+
+/// Scan backwards for either recovery header copy.
+fn scan_headers(file: &File, len: u64) -> Result<Option<(Layout, [u8; 16])>> {
     const WIN: u64 = 1 << 20;
     let mut end = len;
     while end > 0 {
@@ -508,8 +576,27 @@ pub fn check(file: &File, repair: bool) -> Result<RepairReport> {
                     continue;
                 }
             }
+            // Data shards whose hash is unknown (both table copies damaged)
+            // and that were not rebuilt from verified shards have not been
+            // checked by anything yet. Before trusting them, to regenerate
+            // parity or to recompute their hashes, check them against the
+            // stored parity: if every readable parity shard equals parity
+            // computed from this data, the stripe is intact. If not, nothing
+            // can tell which shard is wrong, so the stripe is reported and
+            // left alone. Rewriting parity and hashes from unchecked data
+            // would make damage permanent and unrepairable.
+            let unchecked = data_state.iter().zip(&erased).any(|(s, e)| s.is_none() && !e);
+            if unchecked {
+                let refs: Vec<&[u8]> = restored.iter().map(|s| s.as_slice()).collect();
+                let fresh = crate::rs::encode(count, pcount, &refs)?;
+                let usable: Vec<usize> = (0..pcount).filter(|&j| parity[j].1 != Some(false)).collect();
+                if usable.is_empty() || usable.iter().any(|&j| fresh[j] != parity[j].0) {
+                    rep.unrecoverable_stripes += 1;
+                    continue;
+                }
+            }
             if bad_par > 0 {
-                // Data is complete now: regenerate parity.
+                // Data is complete and checked now: regenerate parity.
                 let refs: Vec<&[u8]> = restored.iter().map(|s| s.as_slice()).collect();
                 let fresh = crate::rs::encode(count, pcount, &refs)?;
                 for (j, sh) in fresh.iter().enumerate() {
@@ -525,7 +612,7 @@ pub fn check(file: &File, repair: bool) -> Result<RepairReport> {
                     }
                 }
             }
-            // Unknown data hashes can be recomputed now the stripe verified.
+            // Unknown data hashes can be recomputed now the stripe is verified.
             for (k, s) in data_state.iter().enumerate() {
                 if s.is_none() {
                     new_parity_hashes.push((k as u64 * l.s + st, shard_hash(&restored[k])));

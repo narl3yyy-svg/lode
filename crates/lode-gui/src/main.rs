@@ -10,6 +10,9 @@
 //! lode-gui integrate desktop|refresh|remove|status|context-menu on|off
 //! ```
 
+// The desktop app needs no unsafe code of its own.
+#![forbid(unsafe_code)]
+
 mod app;
 mod config;
 mod filedialog;

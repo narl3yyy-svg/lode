@@ -62,10 +62,7 @@ pub struct Aes {
 impl Drop for Aes {
     fn drop(&mut self) {
         for rk in self.round_keys.iter_mut() {
-            for b in rk.iter_mut() {
-                // SAFETY: valid exclusive reference.
-                unsafe { std::ptr::write_volatile(b, 0) };
-            }
+            crate::zeroize::wipe(rk);
         }
     }
 }
