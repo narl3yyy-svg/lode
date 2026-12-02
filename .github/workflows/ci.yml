@@ -33,6 +33,18 @@ jobs:
           test "$(cargo tree -p lode-core -e normal,build --prefix none | wc -l)" -eq 1
           test "$(cargo tree -p lode-cli -e normal,build --prefix none | sort -u | wc -l)" -eq 2
 
+  constant-time:
+    name: Constant-time check (Valgrind)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends valgrind
+      # Fails on any branch or memory access that depends on a secret, in the
+      # compiled release build, and proves it would catch a deliberate leak.
+      - run: scripts/ctgrind.sh
+
   msrv:
     name: Minimum supported Rust (library and CLI)
     runs-on: ubuntu-latest
@@ -67,7 +79,7 @@ jobs:
   release:
     name: Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, msrv, offline]
+    needs: [test, constant-time, msrv, offline]
     runs-on: ubuntu-latest
     permissions:
       contents: write

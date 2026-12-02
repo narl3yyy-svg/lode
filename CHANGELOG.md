@@ -4,6 +4,27 @@ All notable changes to Lode are documented here. The project follows
 [Semantic Versioning](https://semver.org/). The on-disk format has its own version
 number, documented in [docs/FORMAT.md](docs/FORMAT.md).
 
+## [Unreleased]
+
+### Security
+- AES no longer uses lookup tables. A table indexed by secret bytes can leak them
+  through the processor cache; the S-box is now computed in constant time. GHASH,
+  hex decoding of `lodesk1` keys, base64 decoding of OpenSSH keys, the key checksum and
+  the check for an all-zero X25519 result are now constant time as well. AES is used
+  only to open a passphrase-protected OpenSSH key; no archive data was affected.
+- A constant-time checker (`scripts/ctgrind.sh`) runs on every push. It runs the
+  cryptography under Valgrind with every secret marked, and fails on any branch or
+  memory access that depends on a secret in the compiled release build.
+- Statistical timing tests (`tests/ct_timing.rs`), the Project Wycheproof test vectors
+  (1,571 cases), and differential fuzz targets that compare every primitive with the
+  RustCrypto crates. The fuzzer and timing tests run every night. Lode itself still has
+  no dependencies. See SECURITY.md.
+
+### Changed
+- SECURITY.md lists 0.6.x as the supported version.
+- Library: `crypto::ct` (constant-time helpers). `aes::Aes::gcm_open` takes the
+  associated data.
+
 ## [0.6.2] - 2026-11-30
 
 ### Fixed

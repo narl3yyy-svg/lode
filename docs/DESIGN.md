@@ -152,6 +152,12 @@ Reed–Solomon parity over GF(2¹⁶) with an additive FFT (O(n log n); `crates/
   length.
 * **Keyed chunk ids and a keyed chunker**: without this, chunk boundaries and identical-chunk
   patterns would let an observer confirm whether a known file is in an encrypted archive.
+* **Constant time where secrets are handled.** Secrets never decide a branch or a memory
+  address (`crypto::ct` holds the helpers). This is checked on the compiled release build
+  by running the cryptography under Valgrind with every secret marked undefined
+  (`scripts/ctgrind.sh`), and statistically by timing (`tests/ct_timing.rs`). The
+  exceptions (Argon2id's second half, Blowfish in bcrypt_pbkdf) are inherent to those
+  algorithms; see SECURITY.md.
 
 **What an observer without the key can see**: that it is a Lode archive, the archive id,
 the number of key slots and their types, the number, types and sizes of records, and the

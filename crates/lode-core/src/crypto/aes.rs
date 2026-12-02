@@ -4,54 +4,56 @@
 
 #![allow(clippy::needless_range_loop)]
 
-const fn xtime(x: u8) -> u8 {
-    (x << 1) ^ if x & 0x80 != 0 { 0x1b } else { 0 }
+// Constant time: AES is usually written with a 256-byte S-box table, and a
+// table indexed by secret bytes leaks them through the cache. Here the S-box
+// is computed: the inverse in GF(2^8) as x^254 by a fixed chain of
+// multiplications, each one branch-free, then the affine map. It is slower
+// than a table, which does not matter for reading a key file once.
+
+/// x * 2 in GF(2^8), without branching on x.
+#[inline]
+fn xtime(x: u8) -> u8 {
+    (x << 1) ^ (0x1b & super::ct::mask8(x >> 7))
 }
 
-const fn gmul(mut a: u8, mut b: u8) -> u8 {
+/// a * b in GF(2^8): eight fixed steps, no branches on a or b.
+#[inline]
+fn gmul(mut a: u8, mut b: u8) -> u8 {
     let mut p = 0u8;
-    while b != 0 {
-        if b & 1 != 0 {
-            p ^= a;
-        }
+    for _ in 0..8 {
+        p ^= a & super::ct::mask8(b & 1);
         a = xtime(a);
         b >>= 1;
     }
     p
 }
 
-/// The S-box: multiplicative inverse in GF(2^8) followed by the affine map.
-const SBOX: [u8; 256] = {
-    let mut s = [0u8; 256];
-    let mut x = 0usize;
-    while x < 256 {
-        // Inverse by search (x^254 would also do); 0 maps to 0.
-        let mut inv = 0u8;
-        if x != 0 {
-            let mut y = 1usize;
-            while y < 256 {
-                if gmul(x as u8, y as u8) == 1 {
-                    inv = y as u8;
-                }
-                y += 1;
-            }
-        }
-        let b = inv;
-        s[x] = b ^ b.rotate_left(1) ^ b.rotate_left(2) ^ b.rotate_left(3) ^ b.rotate_left(4) ^ 0x63;
-        x += 1;
-    }
-    s
-};
+/// x^254, the multiplicative inverse (0 maps to 0).
+fn inverse(x: u8) -> u8 {
+    let x2 = gmul(x, x);
+    let x3 = gmul(x2, x);
+    let x6 = gmul(x3, x3);
+    let x12 = gmul(x6, x6);
+    let x15 = gmul(x12, x3);
+    let x30 = gmul(x15, x15);
+    let x60 = gmul(x30, x30);
+    let x120 = gmul(x60, x60);
+    let x240 = gmul(x120, x120);
+    let x252 = gmul(x240, x12);
+    gmul(x252, x2)
+}
 
-const INV_SBOX: [u8; 256] = {
-    let mut s = [0u8; 256];
-    let mut i = 0;
-    while i < 256 {
-        s[SBOX[i] as usize] = i as u8;
-        i += 1;
-    }
-    s
-};
+/// The S-box (FIPS-197, 5.1.1).
+fn sub_byte(x: u8) -> u8 {
+    let b = inverse(x);
+    b ^ b.rotate_left(1) ^ b.rotate_left(2) ^ b.rotate_left(3) ^ b.rotate_left(4) ^ 0x63
+}
+
+/// The inverse S-box: undo the affine map, then invert.
+fn inv_sub_byte(y: u8) -> u8 {
+    let b = y ^ 0x63;
+    inverse(b.rotate_left(1) ^ b.rotate_left(3) ^ b.rotate_left(6))
+}
 
 pub struct Aes {
     round_keys: Vec<[u8; 16]>,
@@ -80,10 +82,10 @@ impl Aes {
         for i in nk..total {
             let mut t = w[i - 1];
             if i % nk == 0 {
-                t = [SBOX[t[1] as usize] ^ rcon, SBOX[t[2] as usize], SBOX[t[3] as usize], SBOX[t[0] as usize]];
+                t = [sub_byte(t[1]) ^ rcon, sub_byte(t[2]), sub_byte(t[3]), sub_byte(t[0])];
                 rcon = xtime(rcon);
             } else if nk > 6 && i % nk == 4 {
-                t = t.map(|b| SBOX[b as usize]);
+                t = t.map(sub_byte);
             }
             let p = w[i - nk];
             w.push([p[0] ^ t[0], p[1] ^ t[1], p[2] ^ t[2], p[3] ^ t[3]]);
@@ -100,7 +102,7 @@ impl Aes {
         xor(b, &self.round_keys[0]);
         for r in 1..=n {
             for x in b.iter_mut() {
-                *x = SBOX[*x as usize];
+                *x = sub_byte(*x);
             }
             shift_rows(b);
             if r != n {
@@ -116,7 +118,7 @@ impl Aes {
         for r in (0..n).rev() {
             inv_shift_rows(b);
             for x in b.iter_mut() {
-                *x = INV_SBOX[*x as usize];
+                *x = inv_sub_byte(*x);
             }
             xor(b, &self.round_keys[r]);
             if r != 0 {
@@ -160,15 +162,15 @@ impl Aes {
         true
     }
 
-    /// GCM decryption with a 96-bit IV and no associated data: checks the
-    /// tag first and decrypts only if it matches.
-    pub fn gcm_open(&self, iv: &[u8; 12], data: &mut [u8], tag: &[u8; 16]) -> bool {
+    /// GCM decryption with a 96-bit IV: checks the tag over `aad` and
+    /// `data` first and decrypts only if it matches. OpenSSH uses no `aad`.
+    pub fn gcm_open(&self, iv: &[u8; 12], aad: &[u8], data: &mut [u8], tag: &[u8; 16]) -> bool {
         let mut h = [0u8; 16];
         self.encrypt_block(&mut h);
         let mut j0 = [0u8; 16];
         j0[..12].copy_from_slice(iv);
         j0[15] = 1;
-        let mut s = ghash(&h, data);
+        let mut s = ghash(&h, aad, data);
         let mut ek = j0;
         self.encrypt_block(&mut ek);
         xor(&mut s, &ek);
@@ -190,7 +192,7 @@ impl Aes {
     }
 
     #[cfg(test)]
-    fn gcm_seal(&self, iv: &[u8; 12], data: &mut [u8]) -> [u8; 16] {
+    pub(crate) fn gcm_seal(&self, iv: &[u8; 12], aad: &[u8], data: &mut [u8]) -> [u8; 16] {
         let mut j0 = [0u8; 16];
         j0[..12].copy_from_slice(iv);
         j0[15] = 1;
@@ -207,7 +209,7 @@ impl Aes {
         }
         let mut h = [0u8; 16];
         self.encrypt_block(&mut h);
-        let mut s = ghash(&h, data);
+        let mut s = ghash(&h, aad, data);
         let mut ek = j0;
         self.encrypt_block(&mut ek);
         xor(&mut s, &ek);
@@ -259,32 +261,32 @@ fn inv_mix_columns(s: &mut [u8; 16]) {
     }
 }
 
-/// GHASH over the ciphertext with no associated data.
-fn ghash(h: &[u8; 16], c: &[u8]) -> [u8; 16] {
+/// GHASH (SP 800-38D, 6.4) over `aad` and the ciphertext `c`.
+fn ghash(h: &[u8; 16], aad: &[u8], c: &[u8]) -> [u8; 16] {
     let hv = u128::from_be_bytes(*h);
     let mul = |x: u128| -> u128 {
-        // Multiplication in GF(2^128) with GCM's bit order.
+        // Multiplication in GF(2^128) with GCM's bit order. Masks instead of
+        // branches: H is derived from the key.
         let mut z = 0u128;
         let mut v = hv;
         for i in 0..128 {
-            if (x >> (127 - i)) & 1 == 1 {
-                z ^= v;
-            }
-            let lsb = v & 1;
-            v >>= 1;
-            if lsb == 1 {
-                v ^= 0xe1 << 120;
-            }
+            let bit = ((x >> (127 - i)) & 1) as u64;
+            let m = super::ct::mask64(bit) as u128;
+            z ^= v & (m | (m << 64));
+            let r = super::ct::mask64((v & 1) as u64) as u128;
+            v = (v >> 1) ^ ((0xe1 << 120) & (r | (r << 64)));
         }
         z
     };
     let mut y = 0u128;
-    for chunk in c.chunks(16) {
-        let mut b = [0u8; 16];
-        b[..chunk.len()].copy_from_slice(chunk);
-        y = mul(y ^ u128::from_be_bytes(b));
+    for part in [aad, c] {
+        for chunk in part.chunks(16) {
+            let mut b = [0u8; 16];
+            b[..chunk.len()].copy_from_slice(chunk);
+            y = mul(y ^ u128::from_be_bytes(b));
+        }
     }
-    let lens = (c.len() as u128) * 8; // len(A) = 0 in the high half
+    let lens = ((aad.len() as u128 * 8) << 64) | (c.len() as u128 * 8);
     y = mul(y ^ lens);
     y.to_be_bytes()
 }
@@ -324,13 +326,32 @@ mod tests {
             "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255",
         );
         let mut c = pt.clone();
-        let tag = aes.gcm_seal(&iv, &mut c);
+        let tag = aes.gcm_seal(&iv, &[], &mut c);
         assert_eq!(
             c,
             unhex("42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091473f5985")
         );
         assert_eq!(tag.to_vec(), unhex("4d5c2af327cd64a62cf35abd2ba6fab4"));
-        assert!(aes.gcm_open(&iv, &mut c, &tag));
+        assert!(aes.gcm_open(&iv, &[], &mut c, &tag));
         assert_eq!(c, pt);
+    }
+
+    #[test]
+    fn computed_sbox_matches_fips197() {
+        // FIPS-197 figure 7, first row and a few spot values.
+        let row0 = [0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76];
+        for (x, &want) in row0.iter().enumerate() {
+            assert_eq!(sub_byte(x as u8), want);
+        }
+        assert_eq!(sub_byte(0x53), 0xed);
+        assert_eq!(sub_byte(0xff), 0x16);
+        // A permutation, and the inverse undoes it.
+        let mut seen = [false; 256];
+        for x in 0..=255u8 {
+            let y = sub_byte(x);
+            assert!(!seen[y as usize]);
+            seen[y as usize] = true;
+            assert_eq!(inv_sub_byte(y), x);
+        }
     }
 }

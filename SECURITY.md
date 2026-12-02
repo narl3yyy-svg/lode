@@ -25,20 +25,53 @@ visible by design).
 
 Since 0.5, Lode uses its own implementations of the primitives it needs (BLAKE3, SHA-2,
 BLAKE2b, XChaCha20-Poly1305, Argon2id, X25519, AES and bcrypt_pbkdf, in
-`crates/lode-core/src/crypto`), so that it depends on no third-party code. They follow the
-published specifications and are tested against the official test vectors, against the
-libraries Lode used before (on thousands of random inputs), and against `ssh-keygen` and
-archives written by earlier releases. They have not been audited independently.
+`crates/lode-core/src/crypto`), so that it depends on no third-party code. They have not
+been audited independently. Instead, every change is checked in four independent ways:
 
-Code that handles secrets is written to run in constant time: the X25519 ladder, field
-arithmetic and tag comparisons have no secret-dependent branches or memory accesses.
-Exceptions are by design or harmless: Argon2id's second half uses data-dependent memory
-access as the standard specifies, and AES (used only to read a passphrase-protected SSH key
-file on the local machine) uses table lookups.
+1. **Test vectors.** The official vectors of each specification, and the
+   [Project Wycheproof](https://github.com/C2SP/wycheproof) vectors for X25519,
+   XChaCha20-Poly1305, ChaCha20-Poly1305, AES-GCM and AES-CBC (1,571 cases of edge
+   conditions and known attacks: low-order points, non-canonical encodings, forged and
+   truncated tags). They run with `cargo test` (`src/crypto/wycheproof.rs`).
+2. **Differential fuzzing.** `fuzz/` compares every primitive with the RustCrypto crates
+   (`chacha20poly1305`, `x25519-dalek`, `curve25519-dalek`, `aes`, `aes-gcm`, `sha2`,
+   `blake2`, `blake3`, `argon2`, `bcrypt-pbkdf`) on random inputs, every night in CI.
+   Those crates are used only by the fuzzer, never by Lode itself.
+3. **A constant-time checker on the compiled code** (`scripts/ctgrind.sh`, on every push
+   in CI). It marks keys, passwords, plaintext and shared secrets as *undefined* in
+   Valgrind's memcheck, which then reports every branch and memory address that depends
+   on them, in the optimised machine code the compiler actually produced. Source review
+   cannot see what the optimiser does; this can. A deliberately leaky function and the
+   old table-based AES are both caught by it, which shows that the check works.
+4. **Statistical timing tests** (`tests/ct_timing.rs`, the dudect method, every night in
+   CI). They time each operation on fixed and random secret inputs and fail if the two
+   can be told apart (|t| > 10). On the development machine all operations measure
+   |t| < 3, while an early-exit comparison measures about 1,000.
+
+**What runs in constant time.** X25519 (the ladder, the field arithmetic and the
+conditional swaps), ChaCha20, Poly1305, tag comparisons, AES (the S-box is computed, not
+looked up in a table), GHASH, SHA-2, BLAKE2b, BLAKE3 (also its AVX2 path),
+and the encodings of secrets: hex in `lodesk1` key files and base64 in OpenSSH key files.
+Masks pass through an optimisation barrier so the compiler cannot turn them back into
+branches.
+
+**What does not, by design.**
+- Argon2id is data-independent only in its first half; its second half uses
+  password-dependent memory access, as the standard specifies. This is what makes it
+  resistant to GPU cracking, and the trade-off every Argon2id implementation makes.
+- bcrypt_pbkdf (Blowfish), used only to open a passphrase-protected OpenSSH key on the
+  user's own machine, looks up key-dependent S-boxes by design of the algorithm.
+- The structure of an OpenSSH key file (field lengths, key type, the check words) is
+  parsed with ordinary code. Only the key bytes themselves are handled in constant time.
+- Debug builds check arithmetic for overflow, which adds branches. Release builds, which
+  is what Lode ships and what the checker tests, have none.
+
+The checks show the absence of the leaks they look for, on the machines they run on.
+They are not a substitute for an independent audit, which is welcome.
 
 ## Supported versions
 
 | Version | Supported |
 |---|---|
-| 0.5.x | ✅ |
-| 0.1.x – 0.4.x | ❌ (please upgrade; archives stay compatible) |
+| 0.6.x | ✅ |
+| 0.1.x – 0.5.x | ❌ (please upgrade; archives stay compatible) |

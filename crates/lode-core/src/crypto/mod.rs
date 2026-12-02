@@ -24,7 +24,10 @@ pub mod bcrypt;
 pub mod blake2b;
 mod blowfish_tables;
 pub mod chacha;
+pub mod ct;
 pub mod sha2;
+#[cfg(test)]
+mod wycheproof;
 pub mod x25519;
 
 use chacha::{xchacha20poly1305_open, xchacha20poly1305_seal};
@@ -266,7 +269,7 @@ impl KeySlot {
         let eph_secret = Zeroizing::new(random_array::<32>()?);
         let eph_pub = x25519::x25519_base(&eph_secret);
         let shared = Zeroizing::new(x25519::x25519(&eph_secret, &recipient.0));
-        if shared.iter().all(|&b| b == 0) {
+        if ct::all_zero(&shared[..]) {
             return Err(Error::InvalidArgument("invalid recipient public key".into()));
         }
         let kek = Self::x25519_kek(&shared, &eph_pub, &recipient.0);
@@ -301,7 +304,7 @@ impl KeySlot {
             (KeySlot::Recipient { ephemeral, nonce, wrapped }, Credential::Secret(sk)) => {
                 let mine = x25519::x25519_base(&sk.0);
                 let shared = Zeroizing::new(x25519::x25519(&sk.0, ephemeral));
-                if shared.iter().all(|&b| b == 0) {
+                if ct::all_zero(&shared[..]) {
                     return Ok(None);
                 }
                 let kek = Self::x25519_kek(&shared, ephemeral, &mine);
@@ -399,32 +402,34 @@ fn key_check(prefix: &str, key: &[u8; 32]) -> [u8; 4] {
     c
 }
 
-fn hex_encode(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
-        return None;
-    }
-    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
-}
-
 fn encode_key(prefix: &str, key: &[u8; 32]) -> String {
     let mut b = key.to_vec();
     b.extend_from_slice(&key_check(prefix, key));
-    format!("{prefix}{}", hex_encode(&b))
+    let hex = Zeroizing::new(ct::hex_encode(&b));
+    b.zeroize();
+    let mut text = String::with_capacity(prefix.len() + hex.len());
+    text.push_str(prefix);
+    text.push_str(&hex);
+    text
 }
 
 fn decode_key(prefix: &str, s: &str) -> Result<[u8; 32]> {
-    let s = s.trim();
-    let body = s.strip_prefix(prefix).ok_or_else(|| Error::InvalidArgument(format!("key must start with {prefix}")))?;
-    let bytes = hex_decode(&body.to_ascii_lowercase())
-        .filter(|b| b.len() == 36)
-        .ok_or_else(|| Error::InvalidArgument("malformed key".into()))?;
+    decode_key_bytes(prefix, s.as_bytes())
+}
+
+fn decode_key_bytes(prefix: &str, s: &[u8]) -> Result<[u8; 32]> {
+    // Constant time in the key characters: the text may be a secret key.
+    let s = ct::trim(s);
+    let body = s
+        .strip_prefix(prefix.as_bytes())
+        .ok_or_else(|| Error::InvalidArgument(format!("key must start with {prefix}")))?;
+    let bytes = Zeroizing::new(ct::hex_decode(body).unwrap_or_default());
+    if bytes.len() != 36 {
+        return Err(Error::InvalidArgument("malformed key".into()));
+    }
     let mut key = [0u8; 32];
     key.copy_from_slice(&bytes[..32]);
-    if bytes[32..] != key_check(prefix, &key) {
+    if !ct::eq(&bytes[32..], &key_check(prefix, &key)) {
         return Err(Error::InvalidArgument("key checksum mismatch (typo?)".into()));
     }
     Ok(key)
@@ -487,12 +492,17 @@ impl SecretKey {
         if crate::ssh::looks_like_private(contents) {
             return crate::ssh::parse_private(contents, passphrase);
         }
+        // Line breaks are layout, not key material: only their positions are
+        // made public, so finding the key line does not scan the key itself
+        // with branches.
+        let prefix = SK_PREFIX.as_bytes();
         let line = contents
-            .lines()
-            .map(str::trim)
-            .find(|l| l.starts_with(SK_PREFIX))
+            .as_bytes()
+            .split(|&c| ct::public(c == b'\n'))
+            .map(ct::trim)
+            .find(|l| l.len() >= prefix.len() && ct::eq(&l[..prefix.len()], prefix))
             .ok_or_else(|| Error::InvalidArgument("no secret key found in key file".into()))?;
-        Ok(Self(Zeroizing::new(decode_key(SK_PREFIX, line)?)))
+        Ok(Self(Zeroizing::new(decode_key_bytes(SK_PREFIX, line)?)))
     }
 }
 

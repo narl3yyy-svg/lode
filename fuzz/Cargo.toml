@@ -11,6 +11,22 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 lode-core = { path = "../crates/lode-core" }
 
+# Reference implementations for the differential crypto targets. Only the
+# fuzzer uses them; lode-core and lode-cli have no dependencies.
+aes = "0.8"
+aes-gcm = "0.10"
+argon2 = "0.5"
+bcrypt-pbkdf = "0.10"
+blake2 = "0.10"
+blake3 = "1"
+cbc = "0.1"
+chacha20poly1305 = "0.10"
+cipher = { version = "0.4", features = ["block-padding"] }
+ctr = "0.9"
+curve25519-dalek = "4"
+sha2 = "0.10"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+
 [[bin]]
 name = "metadata"
 path = "fuzz_targets/metadata.rs"
@@ -28,6 +44,41 @@ bench = false
 [[bin]]
 name = "archive"
 path = "fuzz_targets/archive.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "crypto_aead"
+path = "fuzz_targets/crypto_aead.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "crypto_x25519"
+path = "fuzz_targets/crypto_x25519.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "crypto_aes"
+path = "fuzz_targets/crypto_aes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "crypto_hash"
+path = "fuzz_targets/crypto_hash.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "crypto_kdf"
+path = "fuzz_targets/crypto_kdf.rs"
 test = false
 doc = false
 bench = false

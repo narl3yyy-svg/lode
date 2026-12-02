@@ -386,7 +386,10 @@ that its source alone is enough:
 
 * **No dependencies where it matters.** The archive library and the `lode` command use
   nothing but the Rust standard library. Lode carries its own implementations, written
-  from the published specifications and checked against their official test vectors, of:
+  from the published specifications and checked against their official test vectors, of
+  the following. The cryptography is also checked against the Project Wycheproof attack
+  vectors, fuzzed against independent implementations, and tested for constant-time
+  behaviour in the compiled code (see [SECURITY.md](SECURITY.md#cryptography)):
   - zstd (RFC 8878) and BLAKE3;
   - XChaCha20-Poly1305, Argon2id and X25519;
   - the OpenSSH key format;

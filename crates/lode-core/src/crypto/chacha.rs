@@ -268,7 +268,7 @@ impl Poly1305 {
         g1 &= 0xfffffffffff;
         let g2 = h2.wrapping_add(c).wrapping_sub(1 << 42);
         // Select h if h < p, else g (constant time).
-        let mask = (g2 >> 63).wrapping_sub(1);
+        let mask = super::ct::mask64(1 ^ (g2 >> 63));
         h0 = (h0 & !mask) | (g0 & mask);
         h1 = (h1 & !mask) | (g1 & mask);
         h2 = (h2 & !mask) | (g2 & mask);
@@ -298,16 +298,9 @@ pub fn poly1305(key: &[u8; 32], msg: &[u8]) -> [u8; 16] {
     p.finalize()
 }
 
-/// Constant-time comparison.
+/// Constant-time comparison (see [`super::ct::eq`]).
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut d = 0u8;
-    for (x, y) in a.iter().zip(b) {
-        d |= x ^ y;
-    }
-    std::hint::black_box(d) == 0
+    super::ct::eq(a, b)
 }
 
 // ---------------------------------------------------------------------------
@@ -369,7 +362,7 @@ pub fn xchacha20poly1305_open(key: &[u8; 32], nonce: &[u8; 24], aad: &[u8], buf:
 
 /// ChaCha20-Poly1305 (RFC 8439) with a 96-bit nonce, for the test vectors.
 #[cfg(test)]
-fn chacha20poly1305_seal(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], buf: &mut [u8]) -> [u8; 16] {
+pub(crate) fn chacha20poly1305_seal(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], buf: &mut [u8]) -> [u8; 16] {
     let mut c = ChaCha20::ietf(key, nonce, 0);
     let otk = one_time_key(&mut c);
     c.apply(buf);

@@ -180,7 +180,7 @@ fn decrypt(c: &Container, passphrase: &[u8], private: &mut [u8]) -> Result<()> {
         }
         "aes128-cbc" | "aes192-cbc" | "aes256-cbc" => Aes::new(key).cbc_decrypt(iv.try_into().unwrap(), private),
         "aes128-gcm@openssh.com" | "aes256-gcm@openssh.com" => {
-            Aes::new(key).gcm_open(iv.try_into().unwrap(), private, c.tag.as_slice().try_into().unwrap())
+            Aes::new(key).gcm_open(iv.try_into().unwrap(), &[], private, c.tag.as_slice().try_into().unwrap())
         }
         "chacha20-poly1305@openssh.com" => {
             chacha::openssh_chacha_open(key.try_into().unwrap(), 0, private, c.tag.as_slice().try_into().unwrap())

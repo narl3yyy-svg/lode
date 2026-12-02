@@ -183,7 +183,8 @@ impl Fe {
 
     /// Swap `a` and `b` when `swap` is 1, in constant time.
     fn cswap(a: &mut Fe, b: &mut Fe, swap: u64) {
-        let mask = 0u64.wrapping_sub(swap);
+        // black_box keeps the optimizer from turning the mask into a branch.
+        let mask = super::ct::mask64(swap);
         for i in 0..5 {
             let t = mask & (a.0[i] ^ b.0[i]);
             a.0[i] ^= t;

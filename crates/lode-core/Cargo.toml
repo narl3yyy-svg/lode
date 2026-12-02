@@ -12,3 +12,6 @@ authors.workspace = true
 name = "lode"
 
 [dependencies]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(lode_ctgrind)"] }

@@ -21,26 +21,32 @@ pub fn encode(data: &[u8], pad: bool) -> String {
 
 /// Decode, ignoring whitespace; padding is optional. `None` on any other
 /// invalid character or a truncated group.
+///
+/// Constant time in the data (OpenSSH private keys are base64): each
+/// character is mapped by arithmetic, not a table or a `match`. Only whether a
+/// character belongs to the alphabet is treated as public, since line breaks
+/// and padding are layout, not key material.
 pub fn decode(text: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len() * 3 / 4);
     let mut acc = 0u32;
     let mut bits = 0u32;
     let mut padding = 0;
     for &b in text.as_bytes() {
-        let v = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' => {
-                padding += 1;
-                continue;
+        let v = super::ct::base64_value(b);
+        if super::ct::public(v < 0) {
+            // Not in the alphabet, so not key material.
+            match super::ct::public(b) {
+                b'=' => padding += 1,
+                b' ' | b'\t' | b'\r' | b'\n' => {}
+                _ => {
+                    crate::zeroize::Zeroize::zeroize(&mut out);
+                    return None;
+                }
             }
-            b' ' | b'\t' | b'\r' | b'\n' => continue,
-            _ => return None,
-        };
+            continue;
+        }
         if padding > 0 {
+            crate::zeroize::Zeroize::zeroize(&mut out);
             return None; // data after padding
         }
         acc = (acc << 6) | v as u32;
@@ -52,6 +58,7 @@ pub fn decode(text: &str) -> Option<Vec<u8>> {
         }
     }
     if bits >= 6 || padding > 2 {
+        crate::zeroize::Zeroize::zeroize(&mut out);
         return None;
     }
     Some(out)
