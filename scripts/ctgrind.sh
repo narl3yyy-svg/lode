@@ -17,7 +17,8 @@ export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_STRIP=
 VALGRIND="valgrind --tool=memcheck --error-exitcode=99 --error-limit=no --leak-check=no --track-origins=yes -q"
 
 binary() {
-    cargo test --release -p lode-core --test "$1" --no-run 2>&1 | sed -n 's/.*Executable [^(]*(\(.*\))$/\1/p'
+    # --color never: CI sets CARGO_TERM_COLOR=always, which would wrap the line in escapes.
+    cargo test --release -p lode-core --test "$1" --no-run --color never 2>&1 | sed -n 's/.*Executable [^(]*(\(.*\))$/\1/p'
 }
 
 echo "== constant-time checks (release build)"
