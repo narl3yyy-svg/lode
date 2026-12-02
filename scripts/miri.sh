@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run the pure-Rust modules of lode-core under Miri, which detects undefined
+# Run the pure-Rust modules of the library (lode-archive) under Miri, which detects undefined
 # behaviour: out-of-bounds or dangling pointers, data races, invalid values.
 # Its real targets are the modules with `unsafe` code (Argon2's lane memory,
 # the volatile wipes, BLAKE3) and the multi-threaded paths (Argon2 lanes,
@@ -15,6 +15,6 @@
 # Usage: scripts/miri.sh   (needs: rustup toolchain install nightly --component miri)
 set -eu
 cd "$(dirname "$0")/.."
-cargo +nightly miri test -p lode-core --lib -- \
+cargo +nightly miri test -p lode-archive --lib -- \
     bytes:: catalog:: codec:: crypto:: blake3:: format:: zeroize:: zstd:: \
     --skip codec::cm:: --skip zstd::encode::

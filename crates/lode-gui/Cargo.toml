@@ -15,7 +15,7 @@ name = "lode-gui"
 path = "src/main.rs"
 
 [dependencies]
-lode-core = { path = "../lode-core" }
+lode-archive = { path = "../lode-core" }
 # Only what the app uses: OpenGL rendering through winit (X11 and Wayland),
 # the bundled fonts, the clipboard and screen reader support (AccessKit).
 eframe = { version = "0.37", default-features = false, features = ["glow", "x11", "wayland", "default_fonts", "clipboard", "accesskit"] }

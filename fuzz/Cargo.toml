@@ -9,10 +9,10 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-lode-core = { path = "../crates/lode-core" }
+lode-archive = { path = "../crates/lode-core" }
 
 # Reference implementations for the differential crypto targets. Only the
-# fuzzer uses them; lode-core and lode-cli have no dependencies.
+# fuzzer uses them; the library and the command line have no dependencies.
 aes = "0.8"
 aes-gcm = "0.10"
 argon2 = "0.5"

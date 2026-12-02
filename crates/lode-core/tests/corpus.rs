@@ -5,7 +5,7 @@
 //! they are the proof that old archives keep working. To add fixtures for a new
 //! format feature, add a new name to `generate` and run
 //!
-//!     cargo test -p lode-core --test corpus -- --ignored generate
+//!     cargo test -p lode-archive --test corpus -- --ignored generate
 //!
 //! which only writes the fixtures that do not exist yet.
 //!
