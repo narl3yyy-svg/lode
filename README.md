@@ -412,8 +412,11 @@ that its source alone is enough:
   - the OpenSSH key format;
   - the Reed–Solomon recovery code.
 * **A complete specification.** [docs/FORMAT.md](docs/FORMAT.md) describes every byte and
-  every algorithm, including the context-mixing codec of earlier releases, so another program could read
-  `.lode` files from the document alone.
+  every algorithm, including the context-mixing codec of earlier releases, so another program can read
+  `.lode` files from the document alone. This is tested: `tools/lode-read.py`, a reader in
+  plain Python written from FORMAT.md without looking at Lode's code, must read the
+  archives of the corpus and the archives the current `lode` writes exactly as `lode` does
+  (on every push in CI).
 * **Old archives keep working.** Archives written by earlier releases are kept in the
   repository (`crates/lode-core/tests/corpus`). Every build must extract them byte for byte,
   decrypt them and repair them after damage.

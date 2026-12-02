@@ -44,9 +44,22 @@ number, documented in [docs/FORMAT.md](docs/FORMAT.md).
   `lode info --root-hash`. Repairing or resizing the recovery data keeps a signature valid.
   Lode's own Ed25519 is checked against RFC 8032, Wycheproof (210 cases), `ed25519-dalek`
   (fuzzing) and `ssh-keygen` in both directions, and its signing is constant time.
+- `tools/lode-read.py`: an independent reader for unencrypted archives in plain Python
+  (plus `zstandard`), written from FORMAT.md without looking at Lode's code, to prove the
+  specification is complete. CI checks that it reads the corpus and archives the current
+  `lode` writes exactly as `lode` does.
 - Library: `prune::{plan, prune, compact}`, `keyslots`, `sshsig`, `crypto::ed25519`,
   `recovery::ppm`, `reader::root_hash`, `reader::Archive::credentials`,
   `ssh::parse_private_ed25519`, `ssh::SshPublic::ed25519`.
+
+### Documentation
+- FORMAT.md, corrected and completed where writing that reader showed gaps: a hard link's
+  target may come after the link (the text said "earlier"); what a valid trailer is and
+  which header to fall back to; that header copies and trailers of earlier versions lie
+  between records; that records may appear in any order; what "next free sequence
+  number" means and which records the index lists; the exact rules for empty files, holes,
+  symlinks, whiteouts, entry order and extended attributes; and several details of the
+  LCM codec (Appendix A) and the filters (Appendix B).
 
 ### Fixed
 - `lode repair` could make damage permanent. When the damage also hit the same part of

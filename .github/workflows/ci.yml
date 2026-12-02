@@ -45,6 +45,22 @@ jobs:
       # compiled release build, and proves it would catch a deliberate leak.
       - run: scripts/ctgrind.sh
 
+  spec-reader:
+    name: Independent reader (FORMAT.md is complete)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install zstandard==0.25.0
+      - run: cargo build -p lode-cli
+      # tools/lode-read.py was written from docs/FORMAT.md alone. It must read
+      # the corpus and archives the current lode writes exactly as lode does.
+      - run: python tools/test-lode-read.py target/debug/lode
+
   msrv:
     name: Minimum supported Rust (library and CLI)
     runs-on: ubuntu-latest
@@ -79,7 +95,7 @@ jobs:
   release:
     name: Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, constant-time, msrv, offline]
+    needs: [test, constant-time, spec-reader, msrv, offline]
     runs-on: ubuntu-latest
     permissions:
       contents: write

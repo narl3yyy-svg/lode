@@ -4,7 +4,9 @@ This document specifies the on-disk format written by Lode 0.1 and every
 later release. It is normative and complete: an independent implementation
 that follows it can read, write and repair archives compatible with the
 reference implementation. Every algorithm is either a published standard
-(cited) or specified here in full, in appendices A to C. The reference
+(cited) or specified here in full, in appendices A to C. `tools/lode-read.py`,
+a Python reader written from this document alone, checks that claim in CI for
+reading unencrypted archives; the gaps it found are fixed here. The reference
 implementation (`crates/lode-core`) needs nothing but the Rust standard
 library.
 
@@ -30,11 +32,20 @@ Trailer                   128 bytes; ends the protected region
 [ Trailer ]               optional final trailer, a copy with recovery fields set
 ```
 
+Between the header and the current index, the records of earlier versions
+may be interleaved with their header copies and trailers (section 9): at any
+position of that span there is a record (record magic), a header copy (header
+magic, total length as stored in it) or a trailer (128 bytes, trailer magic).
+
 The **protected region** is bytes `0 .. protected_len`, ending with the first
 trailer. Readers locate the archive from the end: the last 128 bytes are tried
 as a trailer; if invalid, the file is scanned backwards for the trailer magic
 and the most recent trailer whose index record verifies is used. This also
-gives crash consistency for appends (section 9).
+gives crash consistency for appends (section 9). A trailer is *valid* if its
+magic and hash are right, its archive id equals the header's, and the record
+at *index record offset* is a type-3 record of *index record length* bytes
+(header included) whose hash verifies. If the header at offset 0 is damaged,
+readers use the copy at *header copy offset* of a valid trailer.
 
 ## 2. Header
 
@@ -51,7 +62,8 @@ gives crash consistency for appends (section 9).
 | end−32 | 32 | `H(all preceding header bytes)` |
 
 A reader must reject a header whose minimum reader version exceeds the
-version it implements. The encrypted flag is set if and only if there is at
+version it implements, and must accept a higher format version otherwise.
+Without key slots the header is 74 bytes (42 + the 32-byte checksum). The encrypted flag is set if and only if there is at
 least one key slot.
 
 ## 3. Records
@@ -71,6 +83,10 @@ Every record is a 64-byte header followed by `payload_len` payload bytes.
 The hash lets any reader check every record without a key and lets salvage
 tools find records by scanning for the magic.
 
+Sequence numbers identify records; they say nothing about position. Records
+may appear in the file in any order, and a catalog may come before the data
+records it refers to.
+
 **Encrypted payloads** are `nonce[24] ‖ ciphertext ‖ tag[16]` produced by
 XChaCha20-Poly1305 with the record key (section 7), a fresh random nonce, and
 associated data `archive_id[16] ‖ record header bytes 0..32`. This binds each
@@ -85,7 +101,7 @@ are the body itself. The *body* is the plaintext payload.
 | 1 | codec: 0 = store, 1 = zstd, 2 = LCM |
 | 1 | filter: 0 = none, 1 = x86, 2 = arm64, 3 = delta |
 | 1 | filter parameter (delta stride 1–16, else 0) |
-| 4 | codec parameter (zstd: level, informational; LCM: table bits 12–22) |
+| 4 | codec parameter (store: 0; zstd: level, informational, any value; LCM: table bits 12–22) |
 | 8 | raw length (≤ 256 MiB) |
 | 4 | chunk count *n* |
 | 36·n | chunk table: `id[32] ‖ length u32` per chunk |
@@ -94,6 +110,11 @@ are the body itself. The *body* is the plaintext payload.
 Codec 1 data is one Zstandard frame (RFC 8878) with the content size in its
 header and no dictionary; any conforming decoder reads it. Codec 2 is LCM
 (appendix A). The filters are specified in appendix B.
+
+For codec 0 the stored data is exactly *raw length* bytes. The chunk table
+and the fields before it are repeated in the index (section 3.4); the two
+must be equal, and readers may reject a mismatch. A data record holds chunks
+of many files, and its filter applies to all of them.
 
 The sum of chunk lengths must equal the raw length. Decoding: decompress to
 exactly *raw length* bytes, then undo the filter **separately on each chunk**
@@ -109,14 +130,18 @@ using chunk-local positions, then verify each chunk against its id (section
 | 8 | raw length |
 | … | data |
 
-Readers should reject raw lengths above 16 GiB, or zstd data claiming an
-expansion of more than 1000:1 when the raw length exceeds 1 MiB.
+With 1 the data is one Zstandard frame (no dictionary) that decompresses to
+exactly *raw length* bytes; readers must not depend on the frame recording
+its content size. Writers store the body uncompressed when zstd does not make
+it smaller. Readers should reject raw lengths above 16 GiB, or zstd data
+claiming an expansion of more than 1000:1 when the raw length exceeds 1 MiB.
 
 ### 3.3 Catalog (raw content of a type-2 record)
 
 ```
 u8      version (1)
-varint  generation number
+varint  generation number (equals the number of the generation that lists
+        this catalog; readers reject a mismatch)
 varint  entry count
 Entry*
 ```
@@ -139,15 +164,36 @@ varint  source inode      (informational)
 kind-specific:
   file:            varint size, varint segment count, segments
   symlink:         bytes target
-  hard link:       bytes path of the linked entry (an earlier file entry)
+  hard link:       bytes path of the linked entry: a *file* entry of the same
+                   view, anywhere in it (often after the link)
   char/block dev:  varint rdev (Linux dev_t encoding)
 varint  extended attribute count
         (bytes name, bytes value)*
 ```
 
+Directories, FIFOs and whiteouts have no kind-specific field. All strings are
+raw bytes; user and group names are usually UTF-8. Symlink targets are stored
+verbatim and may be absolute or dangling; readers must not resolve or
+rewrite them, and ignore a symlink's mode. `atime` is restored, `ctime` is
+informational. A whiteout's other fields are zero and ignored. A hard-link
+entry repeats its target's metadata (same inode); readers create hard links
+after every file of the view exists, skip with a warning a link whose target
+is not a file in the view, and may restore the target's contents as a copy
+when the target itself is not being extracted. Entries appear in any order
+(the reference writer stores directories, links and special files before
+files, which it groups by extension); readers create missing parent
+directories and must not rely on parents preceding children. If a catalog
+lists a path twice, the later entry wins. Extended attribute names carry no
+NUL terminator; values are arbitrary bytes; their order carries no meaning.
+The reference reader restores them on files and directories, not on
+symlinks.
+
 A segment is either `u8 0, varint data-record seq, varint chunk index, varint
 length` (a chunk) or `u8 1, varint length` (a hole, read as zeros and restored
-sparse). Segment lengths must add up to `size`. Extended attributes include
+sparse). The chunk index is 0-based in that record's chunk table, and the
+length equals that chunk's length. Segment lengths must add up to `size`: a
+file of size 0 has no segments, and holes may lie anywhere, including at the
+end (the restored file has length `size`). Extended attributes include
 POSIX ACLs (`system.posix_acl_access`, `system.posix_acl_default`), SELinux
 labels (`security.selinux`) and file capabilities (`security.capability`).
 
@@ -155,11 +201,13 @@ labels (`security.selinux`) and file capabilities (`security.capability`).
 
 ```
 u8      version (1)
-varint  next free sequence number
+varint  next free sequence number: one more than the largest sequence number
+        used in the file, this index record and superseded ones included
 varint  generation count
   per generation:
     varint  number
-    u8      flags: 1 = snapshot (replaces the view of earlier generations)
+    u8      flags: 0, or 1 = snapshot (replaces the view of earlier
+            generations); any other value is an error
     svarint creation time (Unix seconds)
     bytes   label (UTF-8)
     varint  catalog count, then varint catalog record seq*
@@ -175,6 +223,12 @@ varint  record count
       varint chunk count, then (id[32], varint length)* (copy of the chunk table)
 ```
 
+The record table lists every data and catalog record the archive uses, but
+neither this index record nor superseded ones (nor header copies and
+trailers). Writers list records in file order and generations by number;
+readers must not rely on either order and sort generations by number. The
+label may be empty.
+
 The index record's own hash commits to every record hash and is therefore a
 Merkle root of the archive; `lode info` prints it as *Root hash*.
 
@@ -185,7 +239,11 @@ look generations up by number.
 **View of generation g.** Take generations with number ≤ g in ascending order,
 starting from the last one flagged *snapshot* (or the first). Apply their
 catalogs in the listed order; a later entry replaces an earlier entry with the
-same path, and a whiteout removes it.
+same path, and a whiteout removes it. Each entry affects exactly its own
+path: a whiteout or a replacement of a directory does not remove the entries
+below it, and a directory need not be in the view for entries below it to
+be. (The reference writer does not currently emit whiteouts; snapshot
+generations express deletions.)
 
 ## 4. Header copy and trailer
 
@@ -207,6 +265,11 @@ The header copy follows the index record. The 128-byte trailer:
 | 88 | 8 | reserved (0) |
 | 96 | 32 | `H(trailer bytes 0..96)` |
 
+The index record length includes the record header. In the first trailer the
+recovery fields are 0; the final trailer, written after the recovery section,
+is identical except for them. *Latest generation number* is informational;
+the index is authoritative.
+
 ## 5. Chunking
 
 Chunk boundaries are content defined. With target size *A* (a power of two,
@@ -226,7 +289,7 @@ depend on it.
 ## 6. Chunk identifiers
 
 `id = H(chunk)` for unencrypted archives, `id = H_keyed(K_id, chunk)` for
-encrypted ones. Chunks with equal ids are stored once (deduplication).
+encrypted ones, over the raw chunk bytes (decompressed and unfiltered). Chunks with equal ids are stored once (deduplication).
 
 ## 7. Encryption and key slots
 
@@ -354,10 +417,12 @@ dt[n], n = 0..1023: ⌊131072 / (2n + 3)⌋
 probability `pf` (bits 31..20), a slow 15-bit probability `ps` (bits 19..5)
 and a count `n` (bits 4..0); initial value `(2048 << 20) | (16384 << 5)`.
 Update with bit y: `ps += ((y ? 32767 : 0) − ps)·dt[n] >> 16` (64-bit
-product), `pf += ((y ? 4095 : 0) − pf) >> 2`, `n = min(n + 1, 31)`.
+product), `pf += ((y ? 4095 : 0) − pf) >> 2`, then `n = min(n + 1, 31)`
+(dt[n] uses n before the increment).
 A *match counter* (u32) holds a 22-bit probability `p` (bits 31..10) and a
 count `n` (bits 9..0), initially `1 << 31`; update:
-`p += ((y ? 2²²−1 : 0) − p)·dt[n] >> 16`, `n = min(n + 1, 1023)`.
+`p += ((y ? 2²²−1 : 0) − p)·dt[n] >> 16`, then `n = min(n + 1, 1023)` (again
+with n before the increment).
 
 **A.3 State.** `c0` = 1 followed by the bits of the current byte so far (1
 at a byte start); `bpos` = bits so far (0..7); `c4` = the last four bytes
@@ -379,7 +444,7 @@ hash = [h32(1, c4 & 0xFF), h32(2, c4 & 0xFFFF), h32(3, c4 & 0xFFFFFF), h32(4, c4
 ```
 
 At `bpos` 0 and 4: `base[i] = (h32(hash[i], salt) << 4) & mask[i]` with
-`salt = 0` at bpos 0 and `salt = c0` at bpos 4 (also at the start).
+`salt = 0` at bpos 0 and at the very start, and `salt = c0` at bpos 4.
 
 Mixer weights: `W1` of 4·256·22 and `W2` of 256·8·22 entries (i32, all 8192).
 Match counters `M[0..64]`. Two APMs: `A1` with 256 contexts and `A2` with
@@ -407,8 +472,10 @@ Match counters `M[0..64]`. Two APMs: `A1` with 256 contexts and `A2` with
    probability, in 1/4096, that the bit is 1.
 
 **A.5 Coding a bit** y with probability P. Coder state `x1 = 0`,
-`x2 = 2³²−1` (u32); the decoder also keeps `x`, the first four input bytes
-read big-endian (bytes past the end read as 0).
+`x2 = 2³²−1` (u32); the decoder also keeps `x` (u32), the first four input
+bytes read big-endian (bytes past the end read as 0). The compressed data is
+the rest of the data body, without a length prefix; decoding stops after
+*raw length* bytes. All shifts of x1, x2 and x keep 32 bits.
 `xmid = x1 + ((x2 − x1)·P >> 12)` (64-bit product). The decoder sets
 `y = 1 if x ≤ xmid`. Then `x2 = xmid` if y = 1, else `x1 = xmid + 1`. While
 the top bytes of x1 and x2 are equal: the encoder outputs `x2 >> 24`; both
@@ -433,7 +500,8 @@ shift: `x1 = x1 << 8`, `x2 = (x2 << 8) | 255`, and the decoder sets
 
 1. Append b to `hist`; `c8 = (c8 << 8) | (c4 >> 24)`; `c4 = (c4 << 8) | b`.
 2. If b is an ASCII letter or digit or b ≥ 0x80:
-   `word = h32(word ^ lowercase(b), 0x5BD1E995)`; else if `word ≠ 0`:
+   `word = h32(word ^ lowercase(b), 0x5BD1E995)` (lowercase maps only A–Z;
+   bytes ≥ 0x80 are unchanged); else if `word ≠ 0`:
    `word_prev = word`, `word = 0`. If b = 0x0A: `prev_line_start = line_start`,
    `line_start = p`.
 3. If `mlen > 0`, `mptr < p − 1` and `hist[mptr] = b`: `mlen = min(mlen+1, 65535)`,
@@ -452,14 +520,15 @@ Filters are applied to each chunk separately, with positions counted from the
 chunk's start; decoding undoes them after decompression.
 
 **x86 (filter 1).** Scan positions i = 0, 1, … while i + 5 ≤ length. If the
-byte at i is E8 or E9: read the little-endian u32 x at i+1. If `x >> 24` is 00
+byte at i is E8 or E9: read the little-endian u32 x at i+1 (as it is in the
+input being transformed: the stored operand when decoding). If `x >> 24` is 00
 or FF, replace it by y: `y = x + (i + 5)` when encoding, `x − (i + 5)` when
 decoding (mod 2³²), then `y &= 0x01FFFFFF` and, if bit 24 of y is set,
 `y |= 0xFE000000`. In either case continue at i + 5 (the four operand bytes
 are never examined as opcodes). Otherwise continue at i + 1.
 
 **arm64 (filter 2).** For every 4-byte aligned word w (little-endian) with
-`w >> 26 = 0b100101` (the BL instruction): with `pc = i / 4`, replace the low
+`w >> 26 = 0b100101` (the BL instruction) at chunk offset i: with `pc = i / 4`, replace the low
 26 bits by `(imm + pc) mod 2²⁶` when encoding, `(imm − pc) mod 2²⁶` when
 decoding. A trailing partial word is left alone.
 
