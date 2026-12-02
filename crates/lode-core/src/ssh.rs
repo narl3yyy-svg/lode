@@ -66,6 +66,8 @@ impl<'a> Wire<'a> {
 #[derive(Debug, Clone)]
 pub struct SshPublic {
     pub key: PublicKey,
+    /// The Ed25519 public key itself (for checking signatures).
+    pub ed25519: [u8; 32],
     /// The key's comment (often `user@host`), may be empty.
     pub comment: String,
     /// `SHA256:…`, as `ssh-keygen -l` prints it.
@@ -101,7 +103,7 @@ pub fn parse_public(line: &str) -> Result<SshPublic> {
         return Err(invalid_public());
     }
     let fp = base64::encode(&sha2::sha256(&blob), false);
-    Ok(SshPublic { key: PublicKey::from_ed25519(&pk)?, comment, fingerprint: format!("SHA256:{fp}") })
+    Ok(SshPublic { key: PublicKey::from_ed25519(&pk)?, ed25519: pk, comment, fingerprint: format!("SHA256:{fp}") })
 }
 
 fn invalid_private() -> Error {
@@ -197,6 +199,13 @@ fn decrypt(c: &Container, passphrase: &[u8], private: &mut [u8]) -> Result<()> {
 /// Read an OpenSSH private key file. Passphrase-protected keys need
 /// `passphrase`; without one they give [`Error::KeyLocked`].
 pub fn parse_private(text: &str, passphrase: Option<&[u8]>) -> Result<SecretKey> {
+    let (seed, _) = parse_private_ed25519(text, passphrase)?;
+    Ok(SecretKey::from_ed25519_seed(&seed))
+}
+
+/// Read an OpenSSH ed25519 private key file: its 32-byte seed and public
+/// key, for signing. Passphrase-protected keys need `passphrase`.
+pub fn parse_private_ed25519(text: &str, passphrase: Option<&[u8]>) -> Result<(Zeroizing<[u8; 32]>, [u8; 32])> {
     let c = container(text)?;
     let mut private = Zeroizing::new(c.private.clone());
     if c.cipher != "none" {
@@ -238,8 +247,14 @@ pub fn parse_private(text: &str, passphrase: Option<&[u8]>) -> Result<SecretKey>
     if rest.iter().enumerate().any(|(i, &b)| b as usize != i + 1) {
         return Err(invalid_private());
     }
+    // The seed must give the stored public key (RFC 8032).
+    if crate::crypto::ed25519::public_key(&seed) != *pk {
+        return Err(Error::InvalidArgument("SSH key file is inconsistent".into()));
+    }
+    let pk = *pk;
     private.zeroize();
-    Ok(secret)
+    drop(secret);
+    Ok((seed, pk))
 }
 
 /// Whether an OpenSSH private key file needs a passphrase (`None` when the

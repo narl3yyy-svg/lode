@@ -25,6 +25,7 @@ pub mod blake2b;
 mod blowfish_tables;
 pub mod chacha;
 pub mod ct;
+pub mod ed25519;
 pub mod sha2;
 #[cfg(test)]
 mod wycheproof;

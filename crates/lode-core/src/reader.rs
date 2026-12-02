@@ -165,6 +165,23 @@ pub(crate) fn find_trailer(file: &File, len: u64, archive_id: Option<[u8; 16]>) 
     Err(Error::corrupt("no valid trailer found (try `lode repair` or `lode salvage`)"))
 }
 
+/// The root hash of an archive (the hash of its index record) without its
+/// key: it is the record's hash, checked against the record's contents.
+pub fn root_hash(path: &Path) -> Result<[u8; 32]> {
+    let file = File::open(path).at(path)?;
+    let len = file.metadata()?.len();
+    let t = find_trailer(&file, len, None)?;
+    let buf = read_at(&file, t.index_offset, t.index_len as usize)?;
+    if buf.len() < RECORD_HEADER_LEN {
+        return Err(Error::corrupt("index record too short"));
+    }
+    let h = crate::format::check_record(&buf[..RECORD_HEADER_LEN], &buf[RECORD_HEADER_LEN..])?;
+    if h.rtype != RecordType::Index {
+        return Err(Error::corrupt("trailer does not point at an index"));
+    }
+    Ok(h.hash)
+}
+
 /// The trailer that ends the protected region of an archive file (recovery
 /// fields cleared), for adding or replacing recovery data.
 pub fn latest_trailer(file: &File) -> Result<Trailer> {

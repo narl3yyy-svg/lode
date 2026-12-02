@@ -286,6 +286,11 @@ lode keygen -o ~/.lode/backup.key     # prints the public key
 lode c -R lodepk1… nightly.lode /srv/data
 lode x -i ~/.lode/backup.key nightly.lode -C /restore
 
+# Sign an archive with your SSH key; anyone with the public key can check it
+lode sign backup.lode -k ~/.ssh/id_ed25519            # writes backup.lode.sig
+lode verify backup.lode --signer ~/.ssh/id_ed25519.pub
+lode info --root-hash backup.lode | ssh-keygen -Y verify -f allowed_signers -I me -n lode -s backup.lode.sig
+
 # Change what opens an archive later (a laptop key, a new password)
 lode key add secret.lode -R ~/.ssh/id_ed25519.pub
 lode key passwd secret.lode
@@ -306,8 +311,9 @@ Run `lode help <command>` for all options.
 | `append` | `a` | Add a generation; `--snapshot` for backups |
 | `prune` | | Remove generations (`-g N`, or `--keep-last/daily/weekly/monthly/yearly`); `--dry-run` shows what would go |
 | `compact` | | Rewrite the archive with only the data its generations use (verified before it replaces the old file) |
-| `info` | `i` | Statistics, codecs, encryption, generations, root hash |
-| `verify` | `t` | Full integrity check (`--physical` for a keyless fast check) |
+| `info` | `i` | Statistics, codecs, encryption, generations, root hash (`--root-hash` alone) |
+| `sign` | | Sign the root hash with an SSH ed25519 key, writing `ARCHIVE.sig` (OpenSSH SSHSIG) |
+| `verify` | `t` | Full integrity check (`--physical` for a keyless fast check; `--signer KEY` also checks `ARCHIVE.sig`) |
 | `repair` | | Rebuild damaged data from the recovery records |
 | `salvage` | | Rescue intact files from an archive beyond repair |
 | `protect` | | Add or resize recovery data (e.g. after streaming) |
@@ -363,7 +369,8 @@ archive id, its type, sequence number and length, so records cannot be modified,
 truncated or transplanted between archives without detection.
 
 **7. Seal.** Each record carries a BLAKE3 hash; the index lists every record hash, and its own
-hash is the archive's **root hash**, printed by `lode info`, which you can publish or sign. The
+hash is the archive's **root hash**, printed by `lode info`, which you can publish or sign
+with an SSH key (`lode sign`, checked by `lode verify --signer` or `ssh-keygen -Y verify`). The
 index, header and trailer are written so that a damaged or truncated archive can still be
 opened at its last consistent state or salvaged record by record. Finally, the whole archive
 is cut into shards, interleaved into stripes, and protected by Reed–Solomon parity (GF(2¹⁶),

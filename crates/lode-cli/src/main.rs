@@ -47,6 +47,7 @@ enum Cmd {
     Prune(PruneArgs),
     Compact(CompactArgs),
     Key(KeyCmdArgs),
+    Sign(SignArgs),
     Info(InfoArgs),
     Verify(VerifyArgs),
     Repair(RepairArgs),
@@ -146,13 +147,23 @@ struct ListArgs {
 
 struct InfoArgs {
     archive: PathBuf,
+    root_hash: bool,
     keys: KeyArgs,
 }
 
 struct VerifyArgs {
     archive: PathBuf,
     physical: bool,
+    sig: Option<PathBuf>,
+    signer: Option<String>,
     keys: KeyArgs,
+}
+
+struct SignArgs {
+    archive: PathBuf,
+    key: PathBuf,
+    output: Option<PathBuf>,
+    force: bool,
 }
 
 struct RepairArgs {
@@ -378,7 +389,25 @@ fn commands() -> Vec<Command> {
             aliases: &["i"],
             about: "Show archive information and statistics.",
             positionals: vec![pos("archive", true, false, "The archive")],
-            options: with(key_options(), vec![]),
+            options: with(
+                vec![flag(None, "root-hash", "Print only the root hash (no key needed), e.g. for ssh-keygen -Y")],
+                key_options(),
+            ),
+        },
+        Command {
+            name: "sign",
+            aliases: &[],
+            about: "Sign the archive's root hash with an SSH ed25519 key, writing ARCHIVE.sig (OpenSSH \
+                    SSHSIG format, namespace \"lode\"; `ssh-keygen -Y verify` can check it too).",
+            positionals: vec![pos("archive", true, false, "The archive")],
+            options: with(
+                vec![
+                    opt(Some('k'), "key", "FILE", "OpenSSH ed25519 private key (asks for its passphrase)"),
+                    opt(Some('o'), "output", "FILE", "Where to write the signature (default ARCHIVE.sig)"),
+                    flag(Some('f'), "force", "Replace an existing signature file"),
+                ],
+                vec![],
+            ),
         },
         Command {
             name: "verify",
@@ -386,7 +415,16 @@ fn commands() -> Vec<Command> {
             about: "Verify archive integrity (recovery data, checksums, decryption, content).",
             positionals: vec![pos("archive", true, false, "The archive")],
             options: with(
-                vec![flag(None, "physical", "Only check the recovery data and checksums (no key needed, fast)")],
+                vec![
+                    flag(None, "physical", "Only check the recovery data and checksums (no key needed, fast)"),
+                    opt(None, "sig", "FILE", "Also check this signature (default with --signer: ARCHIVE.sig)"),
+                    opt(
+                        None,
+                        "signer",
+                        "PUBKEY",
+                        "The key the signature must be from: \"ssh-ed25519 AAAA...\" or a .pub file",
+                    ),
+                ],
                 key_options(),
             ),
         },
@@ -659,9 +697,26 @@ fn parse_cli() -> Result<Option<(bool, Cmd)>> {
             force: m.flag("force"),
             keys: key_args(&m),
         }),
-        "info" => Cmd::Info(InfoArgs { archive: path(&m, "archive"), keys: key_args(&m) }),
+        "info" => {
+            Cmd::Info(InfoArgs { archive: path(&m, "archive"), root_hash: m.flag("root-hash"), keys: key_args(&m) })
+        }
+        "sign" => Cmd::Sign(SignArgs {
+            archive: path(&m, "archive"),
+            key: PathBuf::from(m.value("key").context("sign needs an SSH ed25519 private key: -k FILE")?),
+            output: m.value("output").map(PathBuf::from),
+            force: m.flag("force"),
+        }),
         "verify" => {
-            Cmd::Verify(VerifyArgs { archive: path(&m, "archive"), physical: m.flag("physical"), keys: key_args(&m) })
+            if m.value("sig").is_some() && m.value("signer").is_none() {
+                bail!("--sig needs --signer: the public key the signature must be from");
+            }
+            Cmd::Verify(VerifyArgs {
+                archive: path(&m, "archive"),
+                physical: m.flag("physical"),
+                sig: m.value("sig").map(PathBuf::from),
+                signer: m.value("signer").map(str::to_string),
+                keys: key_args(&m),
+            })
         }
         "repair" => Cmd::Repair(RepairArgs { archive: path(&m, "archive") }),
         "salvage" => Cmd::Salvage(SalvageArgs {
@@ -1328,6 +1383,12 @@ fn cmd_list(a: ListArgs) -> Result<()> {
 }
 
 fn cmd_info(a: InfoArgs) -> Result<()> {
+    if a.root_hash {
+        // Exactly the message `lode sign` signs.
+        let h = lode::reader::root_hash(&a.archive).with_context(|| format!("reading {}", a.archive.display()))?;
+        println!("{}", ui::hex(&h));
+        return Ok(());
+    }
     let archive = open(&a.archive, &a.keys)?;
     let h = archive.header();
     let st = archive.stats();
@@ -1396,8 +1457,91 @@ fn cmd_info(a: InfoArgs) -> Result<()> {
     Ok(())
 }
 
+/// Sign the root hash of an archive with an SSH ed25519 key.
+fn cmd_sign(a: SignArgs, quiet: bool) -> Result<()> {
+    let out = a.output.clone().unwrap_or_else(|| sig_path(&a.archive));
+    if !a.force && out.exists() {
+        bail!("{} already exists (use --force to replace it)", out.display());
+    }
+    let text = Zeroizing::new(std::fs::read_to_string(&a.key).with_context(|| format!("reading {}", a.key.display()))?);
+    if !lode::ssh::looks_like_private(&text) {
+        bail!("signing needs an OpenSSH ed25519 private key (ssh-keygen -t ed25519); Lode keys only decrypt");
+    }
+    let (seed, pk) = match lode::ssh::parse_private_ed25519(&text, None) {
+        Err(lode::Error::KeyLocked) => {
+            let pass = prompt_password(&format!("Passphrase for {}: ", a.key.display()))?;
+            lode::ssh::parse_private_ed25519(&text, Some(&pass)).map_err(|e| match e {
+                lode::Error::WrongKey => anyhow!("wrong passphrase for {}", a.key.display()),
+                e => e.into(),
+            })?
+        }
+        r => r.with_context(|| format!("reading {}", a.key.display()))?,
+    };
+    let root = lode::reader::root_hash(&a.archive).with_context(|| format!("reading {}", a.archive.display()))?;
+    let sig = lode::sshsig::sign(&seed, lode::sshsig::NAMESPACE, &lode::sshsig::root_hash_message(&root));
+    std::fs::write(&out, sig).with_context(|| format!("writing {}", out.display()))?;
+    if !quiet {
+        println!("Signed root hash {} with {}", ui::hex(&root), fingerprint(&pk));
+        println!("Wrote {}", out.display());
+    }
+    Ok(())
+}
+
+fn sig_path(archive: &Path) -> PathBuf {
+    let mut s = archive.as_os_str().to_owned();
+    s.push(".sig");
+    PathBuf::from(s)
+}
+
+/// `SHA256:...` of an ed25519 public key, as `ssh-keygen -l` prints it.
+fn fingerprint(pk: &[u8; 32]) -> String {
+    let mut blob = Vec::with_capacity(51);
+    for part in [&b"ssh-ed25519"[..], &pk[..]] {
+        blob.extend_from_slice(&(part.len() as u32).to_be_bytes());
+        blob.extend_from_slice(part);
+    }
+    format!("SHA256:{}", lode::crypto::base64::encode(&lode::crypto::sha2::sha256(&blob), false))
+}
+
+/// Check `sig` against the archive's root hash and `signer`.
+fn check_signature(archive: &Path, sig: &Path, signer: &str, quiet: bool) -> Result<bool> {
+    let line = if !lode::ssh::looks_like_public(signer) && Path::new(signer).is_file() {
+        std::fs::read_to_string(signer).with_context(|| format!("reading {signer}"))?
+    } else {
+        signer.to_string()
+    };
+    let line = line.lines().map(str::trim).find(|l| lode::ssh::looks_like_public(l)).unwrap_or("");
+    let pk = lode::ssh::parse_public(line).context("--signer must be an ssh-ed25519 public key")?.ed25519;
+    let text = std::fs::read_to_string(sig).with_context(|| format!("reading {}", sig.display()))?;
+    let root = lode::reader::root_hash(archive).with_context(|| format!("reading {}", archive.display()))?;
+    let result = lode::sshsig::parse(&text)
+        .and_then(|s| s.verify(&pk, lode::sshsig::NAMESPACE, &lode::sshsig::root_hash_message(&root)));
+    match result {
+        Ok(()) => {
+            if !quiet {
+                eprintln!("Signature: OK (root hash signed by {})", fingerprint(&pk));
+            }
+            Ok(true)
+        }
+        Err(e) => {
+            let reason = match e {
+                lode::Error::AuthFailed(m) => m,
+                e => e.to_string(),
+            };
+            eprintln!("Signature: INVALID ({reason})");
+            Ok(false)
+        }
+    }
+}
+
 fn cmd_verify(a: VerifyArgs, quiet: bool) -> Result<ExitCode> {
     let mut bad = false;
+    if let Some(signer) = &a.signer {
+        let sig = a.sig.clone().unwrap_or_else(|| sig_path(&a.archive));
+        if !check_signature(&a.archive, &sig, signer, quiet)? {
+            return Ok(ExitCode::from(2));
+        }
+    }
     let file = std::fs::File::open(&a.archive).with_context(|| format!("opening {}", a.archive.display()))?;
     let phys = lode::recovery::check(&file, false)?;
     if phys.has_recovery {
@@ -1625,6 +1769,7 @@ fn main() -> ExitCode {
         Cmd::Prune(a) => cmd_prune(a, quiet, cancel).map(|_| ExitCode::SUCCESS),
         Cmd::Compact(a) => cmd_compact(&a.archive, &a.keys, quiet, cancel).map(|_| ExitCode::SUCCESS),
         Cmd::Key(a) => cmd_key(a, quiet, cancel).map(|_| ExitCode::SUCCESS),
+        Cmd::Sign(a) => cmd_sign(a, quiet).map(|_| ExitCode::SUCCESS),
         Cmd::Info(a) => cmd_info(a).map(|_| ExitCode::SUCCESS),
         Cmd::Verify(a) => cmd_verify(a, quiet),
         Cmd::Repair(a) => cmd_repair(a),

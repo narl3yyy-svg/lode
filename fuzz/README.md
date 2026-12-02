@@ -26,6 +26,7 @@ cargo +nightly fuzz run crypto_x25519   # X25519, Ed25519 -> X25519 vs x25519-da
 cargo +nightly fuzz run crypto_aes      # AES-128/192/256 block, CTR, CBC, GCM vs aes, ctr, cbc, aes-gcm
 cargo +nightly fuzz run crypto_hash     # SHA-256/512, BLAKE2b, BLAKE3 vs sha2, blake2, blake3
 cargo +nightly fuzz run crypto_kdf      # Argon2id, bcrypt_pbkdf vs argon2, bcrypt-pbkdf
+cargo +nightly fuzz run crypto_ed25519  # Ed25519 keys, signatures and verdicts vs ed25519-dalek
 ```
 
 Seed `archive` with real archives for best coverage, e.g.

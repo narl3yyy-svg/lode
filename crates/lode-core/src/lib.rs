@@ -35,6 +35,7 @@ pub mod recovery;
 pub mod rs;
 pub mod scan;
 pub mod ssh;
+pub mod sshsig;
 pub mod sys;
 pub mod tmp;
 pub mod verify;

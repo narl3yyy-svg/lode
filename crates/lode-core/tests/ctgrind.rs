@@ -186,6 +186,19 @@ fn recipient_key_slot() {
 }
 
 #[test]
+fn ed25519_signing() {
+    // The seed (and so the secret scalar and the nonce) is secret; the
+    // message, the public key and the signature are not.
+    let seed: [u8; 32] = pattern(12);
+    let pk = lode::crypto::ed25519::public_key(&secret(seed));
+    ct::public_bytes(&pk);
+    assert_eq!(pk, lode::crypto::ed25519::public_key(&seed));
+    let sig = lode::crypto::ed25519::sign(&secret(seed), b"root hash");
+    ct::public_bytes(&sig);
+    assert!(lode::crypto::ed25519::verify(&pk, b"root hash", &sig));
+}
+
+#[test]
 fn comparisons_and_encodings() {
     let a = secret_vec(&[1, 2, 3, 4]);
     assert!(ct::eq(&a, &[1, 2, 3, 4]));

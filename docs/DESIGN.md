@@ -189,6 +189,15 @@ the number of key slots and their types, the number, types and sizes of records,
 recovery layout. Everything else (names, sizes, metadata, contents, codec choices) is
 encrypted.
 
+### Signatures
+
+`lode sign` signs the root hash (the index record's hash, a Merkle root over every record)
+rather than the file: recovery data and header copies are outside it, so `lode repair` and
+`lode protect` keep a signature valid, while any change to the contents or history does not.
+The signed message is the hex root hash and a newline, exactly what `lode info
+--root-hash` prints, in OpenSSH's SSHSIG format (namespace `lode`), so OpenSSH alone can
+check it. Ed25519 is Lode's own (RFC 8032), on the field arithmetic X25519 already uses.
+
 ### Extraction safety
 
 Paths are untrusted. Each component is opened with `openat(O_NOFOLLOW | O_DIRECTORY)`

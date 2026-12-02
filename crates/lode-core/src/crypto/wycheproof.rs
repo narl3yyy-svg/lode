@@ -6,7 +6,7 @@
 //! tag size other than 96 and 128 bits, which neither Lode nor OpenSSH use).
 //! The tests count the vectors they run, so a truncated file fails.
 
-use super::{aes::Aes, chacha, ct, x25519};
+use super::{aes::Aes, chacha, ct, ed25519, x25519};
 
 fn unhex(s: &str) -> Vec<u8> {
     if s == "-" {
@@ -165,5 +165,26 @@ fn aes_cbc_vectors() {
     }
     if !cfg!(miri) {
         assert_eq!(n, 216);
+    }
+}
+
+#[test]
+fn ed25519_vectors() {
+    let mut n = 0;
+    for (id, result, c) in tests(include_str!("../../tests/wycheproof/ed25519.txt")) {
+        let (pk, msg, sig) = (unhex(c[0]), unhex(c[1]), unhex(c[2]));
+        let ok = match (arr::<32>(&pk), arr::<64>(&sig)) {
+            (Some(pk), Some(sig)) => ed25519::verify(&pk, &msg, &sig),
+            _ => false, // wrong lengths are refused by the types
+        };
+        match result {
+            "valid" => assert!(ok, "tcId {id} must verify"),
+            "invalid" => assert!(!ok, "tcId {id} must be rejected"),
+            _ => {} // "acceptable": either answer is allowed
+        }
+        n += 1;
+    }
+    if !cfg!(miri) {
+        assert_eq!(n, 210);
     }
 }

@@ -53,6 +53,7 @@ jobs:
           - crypto_aes
           - crypto_hash
           - crypto_kdf
+          - crypto_ed25519
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install nightly --profile minimal

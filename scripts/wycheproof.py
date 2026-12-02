@@ -23,6 +23,7 @@ FILES = {
     "aes_gcm": ("aead", ["ivSize", "tagSize"], ["key", "iv", "aad", "msg", "ct", "tag"]),
     "aes_cbc_pkcs5": ("cbc", [], ["key", "iv", "msg", "ct"]),
     "x25519": ("x25519", [], ["private", "public", "shared"]),
+    "ed25519": ("eddsa", [], ["pk", "msg", "sig"]),
 }
 
 
@@ -38,7 +39,8 @@ def main(src: Path) -> None:
             for t in group["tests"]:
                 cols = [str(t["tcId"]), t["result"]]
                 cols += [str(group[g]) for g in group_fields]
-                cols += [t[f] or "-" for f in fields]
+                # The EdDSA public key belongs to the group.
+                cols += [(group["publicKey"][f] if f == "pk" else t[f]) or "-" for f in fields]
                 lines.append(" ".join(cols))
         (OUT / f"{name}.txt").write_text("\n".join(lines) + "\n")
         print(f"{name}: {data['numberOfTests']} tests")

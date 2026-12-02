@@ -7,13 +7,13 @@
 const MASK: u64 = (1 << 51) - 1;
 
 #[derive(Clone, Copy, Debug)]
-struct Fe([u64; 5]);
+pub(super) struct Fe([u64; 5]);
 
 impl Fe {
-    const ZERO: Fe = Fe([0; 5]);
-    const ONE: Fe = Fe([1, 0, 0, 0, 0]);
+    pub(super) const ZERO: Fe = Fe([0; 5]);
+    pub(super) const ONE: Fe = Fe([1, 0, 0, 0, 0]);
 
-    fn from_bytes(b: &[u8; 32]) -> Fe {
+    pub(super) fn from_bytes(b: &[u8; 32]) -> Fe {
         let load = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
         // The top bit is ignored (RFC 7748).
         Fe([
@@ -26,7 +26,7 @@ impl Fe {
     }
 
     /// Fully reduced little-endian encoding.
-    fn to_bytes(self) -> [u8; 32] {
+    pub(super) fn to_bytes(self) -> [u8; 32] {
         let mut t = self.carry().carry().0;
         // Subtract p if t >= p: compute t + 19, see whether it overflows 2^255.
         let mut q = (t[0] + 19) >> 51;
@@ -72,21 +72,21 @@ impl Fe {
         Fe(t)
     }
 
-    fn add(self, o: Fe) -> Fe {
+    pub(super) fn add(self, o: Fe) -> Fe {
         Fe(std::array::from_fn(|i| self.0[i] + o.0[i])).carry()
     }
 
-    fn sub(self, o: Fe) -> Fe {
+    pub(super) fn sub(self, o: Fe) -> Fe {
         // Add 2p first so nothing underflows.
         const TWO_P: [u64; 5] = [0xFFFFFFFFFFFDA, 0xFFFFFFFFFFFFE, 0xFFFFFFFFFFFFE, 0xFFFFFFFFFFFFE, 0xFFFFFFFFFFFFE];
         Fe(std::array::from_fn(|i| self.0[i] + TWO_P[i] - o.0[i])).carry()
     }
 
-    fn neg(self) -> Fe {
+    pub(super) fn neg(self) -> Fe {
         Fe::ZERO.sub(self)
     }
 
-    fn mul(self, o: Fe) -> Fe {
+    pub(super) fn mul(self, o: Fe) -> Fe {
         let a = self.0;
         let b = o.0;
         let m = |x: u64, y: u64| x as u128 * y as u128;
@@ -111,11 +111,11 @@ impl Fe {
         Fe(r)
     }
 
-    fn square(self) -> Fe {
+    pub(super) fn square(self) -> Fe {
         self.mul(self)
     }
 
-    fn mul_small(self, k: u64) -> Fe {
+    pub(super) fn mul_small(self, k: u64) -> Fe {
         let mut c = [0u128; 5];
         for i in 0..5 {
             c[i] = self.0[i] as u128 * k as u128;
@@ -157,7 +157,7 @@ impl Fe {
     }
 
     /// Inverse (0 maps to 0): self^(p - 2).
-    fn invert(self) -> Fe {
+    pub(super) fn invert(self) -> Fe {
         let (t, x11) = self.pow22501();
         t.pow2k(5).mul(x11)
     }
@@ -168,21 +168,21 @@ impl Fe {
         t.pow2k(2).mul(self)
     }
 
-    fn is_zero(self) -> bool {
+    pub(super) fn is_zero(self) -> bool {
         let b = self.to_bytes();
         b.iter().fold(0u8, |a, x| a | x) == 0
     }
 
-    fn equals(self, o: Fe) -> bool {
+    pub(super) fn equals(self, o: Fe) -> bool {
         self.sub(o).is_zero()
     }
 
-    fn is_negative(self) -> bool {
+    pub(super) fn is_negative(self) -> bool {
         self.to_bytes()[0] & 1 == 1
     }
 
     /// Swap `a` and `b` when `swap` is 1, in constant time.
-    fn cswap(a: &mut Fe, b: &mut Fe, swap: u64) {
+    pub(super) fn cswap(a: &mut Fe, b: &mut Fe, swap: u64) {
         // black_box keeps the optimizer from turning the mask into a branch.
         let mask = super::ct::mask64(swap);
         for i in 0..5 {
@@ -242,7 +242,7 @@ pub fn x25519_base(scalar: &[u8; 32]) -> [u8; 32] {
 // Edwards points (only what the Ed25519 -> X25519 conversion needs)
 
 /// d = -121665 / 121666
-fn edwards_d() -> Fe {
+pub(super) fn edwards_d() -> Fe {
     Fe::ZERO.sub(Fe::ONE.mul_small(121665)).mul(Fe::ONE.mul_small(121666).invert())
 }
 
@@ -257,10 +257,10 @@ fn sqrt_m1() -> Fe {
 
 /// Extended coordinates (X : Y : Z : T) on -x^2 + y^2 = 1 + d x^2 y^2.
 #[derive(Clone, Copy)]
-struct Point {
-    x: Fe,
-    y: Fe,
-    z: Fe,
+pub(super) struct Point {
+    pub(super) x: Fe,
+    pub(super) y: Fe,
+    pub(super) z: Fe,
 }
 
 impl Point {
@@ -283,7 +283,7 @@ impl Point {
 }
 
 /// Decompress an Ed25519 public key; `None` if it is not a curve point.
-fn decompress(bytes: &[u8; 32]) -> Option<Point> {
+pub(super) fn decompress(bytes: &[u8; 32]) -> Option<Point> {
     let y = Fe::from_bytes(bytes);
     let sign = bytes[31] >> 7;
     let yy = y.square();

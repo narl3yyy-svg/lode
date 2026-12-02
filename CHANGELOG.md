@@ -38,8 +38,15 @@ number, documented in [docs/FORMAT.md](docs/FORMAT.md).
   password leaves no trace in old header copies; the contents and the data key stay the
   same. Copies made before still open with the old password (see SECURITY.md).
 - Desktop app: **Keys…** in the archive browser does the same.
-- Library: `prune::{plan, prune, compact}`, `keyslots`, `recovery::ppm`,
-  `reader::Archive::credentials`.
+- `lode sign ARCHIVE -k SSH_KEY` signs the archive's root hash with an SSH ed25519 key
+  (OpenSSH SSHSIG format, namespace `lode`), writing `ARCHIVE.sig`. `lode verify --signer
+  KEY [--sig FILE]` checks it, and so does `ssh-keygen -Y verify` with
+  `lode info --root-hash`. Repairing or resizing the recovery data keeps a signature valid.
+  Lode's own Ed25519 is checked against RFC 8032, Wycheproof (210 cases), `ed25519-dalek`
+  (fuzzing) and `ssh-keygen` in both directions, and its signing is constant time.
+- Library: `prune::{plan, prune, compact}`, `keyslots`, `sshsig`, `crypto::ed25519`,
+  `recovery::ppm`, `reader::root_hash`, `reader::Archive::credentials`,
+  `ssh::parse_private_ed25519`, `ssh::SshPublic::ed25519`.
 
 ### Fixed
 - `lode repair` could make damage permanent. When the damage also hit the same part of

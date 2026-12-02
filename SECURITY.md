@@ -52,20 +52,33 @@ password (or holds a removed key) can unwrap the data key from that copy, and th
 opens the new file too, including anything added later. To lock someone out for good,
 extract the archive, create a new one (it gets a new data key) and delete every old copy.
 
+## Signatures
+
+`lode sign` signs an archive's root hash with an SSH ed25519 key, in OpenSSH's SSHSIG
+format with the namespace `lode`, so `ssh-keygen -Y verify` checks it too. The root hash is
+the hash of the index record, which lists the hash of every record, so the signature covers
+the archive's whole content and history. It does not cover the recovery data (so repairing
+or resizing it keeps the signature valid) or the key slots in the header (so changing
+passwords does not either; the contents cannot change without the root hash changing). A
+signature shows who vouched for an archive's contents, not that the signer wrote them.
+Signing is constant time in the key (checked by `scripts/ctgrind.sh`); Ed25519 is tested
+against RFC 8032, the Wycheproof vectors and `ed25519-dalek`, and interoperates with
+`ssh-keygen` in both directions.
+
 ## Cryptography
 
 Since 0.5, Lode uses its own implementations of the primitives it needs (BLAKE3, SHA-2,
-BLAKE2b, XChaCha20-Poly1305, Argon2id, X25519, AES and bcrypt_pbkdf, in
+BLAKE2b, XChaCha20-Poly1305, Argon2id, X25519, Ed25519, AES and bcrypt_pbkdf, in
 `crates/lode-core/src/crypto`), so that it depends on no third-party code. They have not
 been audited independently. Instead, every change is checked in four independent ways:
 
 1. **Test vectors.** The official vectors of each specification, and the
    [Project Wycheproof](https://github.com/C2SP/wycheproof) vectors for X25519,
-   XChaCha20-Poly1305, ChaCha20-Poly1305, AES-GCM and AES-CBC (1,571 cases of edge
-   conditions and known attacks: low-order points, non-canonical encodings, forged and
-   truncated tags). They run with `cargo test` (`src/crypto/wycheproof.rs`).
+   XChaCha20-Poly1305, ChaCha20-Poly1305, AES-GCM, AES-CBC and Ed25519 (1,781 cases of
+   edge conditions and known attacks: low-order points, non-canonical encodings, forged
+   and truncated tags, malleable signatures). They run with `cargo test` (`src/crypto/wycheproof.rs`).
 2. **Differential fuzzing.** `fuzz/` compares every primitive with the RustCrypto crates
-   (`chacha20poly1305`, `x25519-dalek`, `curve25519-dalek`, `aes`, `aes-gcm`, `sha2`,
+   (`chacha20poly1305`, `x25519-dalek`, `curve25519-dalek`, `ed25519-dalek`, `aes`, `aes-gcm`, `sha2`,
    `blake2`, `blake3`, `argon2`, `bcrypt-pbkdf`) on random inputs, every night in CI.
    Those crates are used only by the fuzzer, never by Lode itself.
 3. **A constant-time checker on the compiled code** (`scripts/ctgrind.sh`, on every push
