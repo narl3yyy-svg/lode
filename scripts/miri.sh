@@ -7,9 +7,9 @@
 #
 # Not run: system calls and FFI (sys, foreign, extract, scan, tmp: Miri cannot
 # run them), and modules without unsafe code whose tests take hours under
-# Miri: the chunker, the LCM codec, and Reed-Solomon (whose 4-million-entry
-# multiplication table alone takes Miri hours to build). The fuzz targets
-# cover those. Other tests too slow for Miri use smaller inputs there
+# Miri: the chunker, the LCM codec, Reed-Solomon (whose 4-million-entry
+# multiplication table alone takes Miri hours to build) and the zstd encoder
+# (megabytes at every level). The fuzz targets cover those. Other tests too slow for Miri use smaller inputs there
 # (`cfg!(miri)`) or say why they are skipped.
 #
 # Usage: scripts/miri.sh   (needs: rustup toolchain install nightly --component miri)
@@ -17,4 +17,4 @@ set -eu
 cd "$(dirname "$0")/.."
 cargo +nightly miri test -p lode-core --lib -- \
     bytes:: catalog:: codec:: crypto:: blake3:: format:: zeroize:: zstd:: \
-    --skip codec::cm::
+    --skip codec::cm:: --skip zstd::encode::
