@@ -6,6 +6,8 @@ number, documented in [docs/FORMAT.md](docs/FORMAT.md).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-02
+
 ### Security
 - AES no longer uses lookup tables. A table indexed by secret bytes can leak them
   through the processor cache; the S-box is now computed in constant time. GHASH,
@@ -121,7 +123,7 @@ number, documented in [docs/FORMAT.md](docs/FORMAT.md).
   after an extraction ends or fails.
 
 ### Changed
-- SECURITY.md lists 0.6.x as the supported version.
+- SECURITY.md lists 0.7.x as the supported version.
 - Fuzzing runs every night in CI: every target for 10 minutes, keeping its corpus. New
   targets cover the zstd decoder (also against libzstd in both directions), the LCM
   decoder, the filters, the OpenSSH key parsers, Reed–Solomon, and repair of damaged

@@ -117,5 +117,5 @@ They are not a substitute for an independent audit, which is welcome.
 
 | Version | Supported |
 |---|---|
-| 0.6.x | ✅ |
-| 0.1.x – 0.5.x | ❌ (please upgrade; archives stay compatible) |
+| 0.7.x | ✅ |
+| 0.1.x – 0.6.x | ❌ (please upgrade; archives stay compatible) |
