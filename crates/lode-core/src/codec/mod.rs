@@ -88,17 +88,20 @@ pub fn zstd_decode_frames(data: &[u8], limit: usize) -> Result<Vec<u8>> {
 // ---------------------------------------------------------------------------
 // Block encode / decode
 
-fn apply_filter(raw: &[u8], lens: &[u32], filter: Filter) -> Vec<u8> {
-    let mut buf = raw.to_vec();
-    if filter != Filter::None {
-        let mut off = 0usize;
-        for &l in lens {
-            let end = off + l as usize;
-            filter.encode(&mut buf[off..end]);
-            off = end;
-        }
+/// The block with `filter` applied to each chunk; without a filter, the
+/// block itself (no copy).
+fn apply_filter<'a>(raw: &'a [u8], lens: &[u32], filter: Filter) -> std::borrow::Cow<'a, [u8]> {
+    if filter == Filter::None {
+        return std::borrow::Cow::Borrowed(raw);
     }
-    buf
+    let mut buf = raw.to_vec();
+    let mut off = 0usize;
+    for &l in lens {
+        let end = off + l as usize;
+        filter.encode(&mut buf[off..end]);
+        off = end;
+    }
+    std::borrow::Cow::Owned(buf)
 }
 
 /// Sample up to four evenly spaced 64 KiB windows of the block.
@@ -153,9 +156,28 @@ fn choose_filter(parts: &[&[u8]], class: Class) -> Filter {
 
 /// Encode a block. `lens` are the chunk lengths making up `raw`.
 pub fn encode_block(raw: &[u8], lens: &[u32], class: Class) -> Result<Encoded> {
+    Ok(encode_choice(raw, lens, class)?.unwrap_or_else(|| Encoded {
+        codec: Codec::Store,
+        filter: Filter::None,
+        data: raw.to_vec(),
+    }))
+}
+
+/// [`encode_block`] that takes the block by value: when it is stored as is
+/// (already compressed data), the block itself becomes the output, without
+/// a copy.
+pub fn encode_block_owned(raw: Vec<u8>, lens: &[u32], class: Class) -> Result<Encoded> {
+    Ok(match encode_choice(&raw, lens, class)? {
+        Some(e) => e,
+        None => Encoded { codec: Codec::Store, filter: Filter::None, data: raw },
+    })
+}
+
+/// The encoding of a block, or `None` to store it as is.
+fn encode_choice(raw: &[u8], lens: &[u32], class: Class) -> Result<Option<Encoded>> {
     debug_assert_eq!(lens.iter().map(|&l| l as usize).sum::<usize>(), raw.len());
     if raw.is_empty() {
-        return Ok(Encoded { codec: Codec::Store, filter: Filter::None, data: Vec::new() });
+        return Ok(None);
     }
     let level = ZSTD_LEVEL;
     let parts = sample(raw);
@@ -168,34 +190,65 @@ pub fn encode_block(raw: &[u8], lens: &[u32], class: Class) -> Result<Encoded> {
     let probe = sampled_size(&parts, Filter::None, zsize(1));
     let ratio = probe as f64 / sample_len.max(1) as f64;
     if ratio > 0.995 {
-        return Ok(Encoded { codec: Codec::Store, filter: Filter::None, data: raw.to_vec() });
+        return Ok(None);
     }
     if ratio > 0.97 {
         let data = zstd_compress(raw, level.min(3))?;
         if data.len() < raw.len() {
-            return Ok(Encoded { codec: Codec::Zstd { level: level.min(3) }, filter: Filter::None, data });
+            return Ok(Some(Encoded { codec: Codec::Zstd { level: level.min(3) }, filter: Filter::None, data }));
         }
-        return Ok(Encoded { codec: Codec::Store, filter: Filter::None, data: raw.to_vec() });
+        return Ok(None);
     }
 
     let filter = choose_filter(&parts, class);
     let filtered = apply_filter(raw, lens, filter);
     let data = zstd_compress(&filtered, level)?;
+    drop(filtered);
     if data.len() >= raw.len() {
-        return Ok(Encoded { codec: Codec::Store, filter: Filter::None, data: raw.to_vec() });
+        return Ok(None);
     }
-    Ok(Encoded { codec: Codec::Zstd { level }, filter, data })
+    Ok(Some(Encoded { codec: Codec::Zstd { level }, filter, data }))
 }
 
 /// Decode a block back to its raw (unfiltered) bytes.
 pub fn decode_block(codec: Codec, filter: Filter, data: &[u8], raw_len: usize, lens: &[u32]) -> Result<Vec<u8>> {
+    match codec {
+        Codec::Store => decode_block_owned(codec, filter, data.to_vec(), raw_len, lens),
+        _ => decode_inner(codec, filter, data, None, raw_len, lens),
+    }
+}
+
+/// [`decode_block`] that takes the stored data by value: a stored block
+/// becomes the output itself, without a copy.
+pub fn decode_block_owned(
+    codec: Codec,
+    filter: Filter,
+    data: Vec<u8>,
+    raw_len: usize,
+    lens: &[u32],
+) -> Result<Vec<u8>> {
+    match codec {
+        Codec::Store => decode_inner(codec, filter, &[], Some(data), raw_len, lens),
+        _ => decode_inner(codec, filter, &data, None, raw_len, lens),
+    }
+}
+
+fn decode_inner(
+    codec: Codec,
+    filter: Filter,
+    data: &[u8],
+    owned: Option<Vec<u8>>,
+    raw_len: usize,
+    lens: &[u32],
+) -> Result<Vec<u8>> {
     if raw_len > MAX_BLOCK_RAW {
         return Err(Error::corrupt(format!("block too large ({raw_len} bytes)")));
     }
-    let mut out = match codec {
-        Codec::Store => data.to_vec(),
-        Codec::Zstd { .. } => zstd_decompress(data, raw_len)?,
-        Codec::Lcm { table_bits } => lcm::decompress(data, raw_len, table_bits)?,
+    let mut out = match (codec, owned) {
+        (Codec::Store, Some(v)) => v,
+        (Codec::Store, None) => data.to_vec(),
+        (Codec::Zstd { .. }, _) => zstd_decompress(data, raw_len)?,
+        (Codec::Lcm { table_bits }, _) => lcm::decompress(data, raw_len, table_bits)?,
     };
     if out.len() != raw_len {
         return Err(Error::corrupt(format!("block decoded to {} bytes, expected {raw_len}", out.len())));

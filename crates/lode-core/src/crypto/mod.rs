@@ -186,6 +186,24 @@ impl Keys {
         Ok(())
     }
 
+    /// Like [`Self::open`], but in place: `sealed` becomes the plaintext,
+    /// without a second buffer of its size.
+    pub fn open_in_place(&self, sealed: &mut Vec<u8>, aad: &[u8], what: &str) -> Result<()> {
+        let key = self.record.as_ref().ok_or(Error::KeyRequired)?;
+        if sealed.len() < NONCE_LEN + TAG_LEN {
+            return Err(Error::AuthFailed(format!("{what}: too short")));
+        }
+        let ct_end = sealed.len() - TAG_LEN;
+        let nonce: [u8; NONCE_LEN] = sealed[..NONCE_LEN].try_into().unwrap();
+        let tag: [u8; TAG_LEN] = sealed[ct_end..].try_into().unwrap();
+        if !xchacha20poly1305_open(key, &nonce, aad, &mut sealed[NONCE_LEN..ct_end], &tag) {
+            return Err(Error::AuthFailed(what.to_string()));
+        }
+        sealed.truncate(ct_end);
+        sealed.drain(..NONCE_LEN);
+        Ok(())
+    }
+
     /// Decrypt `nonce || ciphertext || tag` and return the plaintext.
     pub fn open(&self, sealed: &[u8], aad: &[u8], what: &str) -> Result<Vec<u8>> {
         let key = self.record.as_ref().ok_or(Error::KeyRequired)?;

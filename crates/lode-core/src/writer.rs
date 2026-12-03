@@ -28,12 +28,12 @@ use crate::zeroize::Zeroizing;
 use crate::catalog::{encode_catalog, ChunkRef, DataInfo, Entry, Generation, Index, Kind, RecordInfo, Segment};
 use crate::chunker::{ChunkParams, Chunker};
 use crate::classify::{classify, Class};
-use crate::codec::encode_block;
+use crate::codec::encode_block_owned;
 use crate::crypto::{random_array, Credential, DataKey, KdfParams, KeySlot, Keys, PublicKey};
 use crate::error::{Error, IoContext, Result};
 use crate::format::{
-    build_record, encode_meta, ChunkId, DataBody, Header, RecordType, Trailer, FLAG_ENCRYPTED, FORMAT_VERSION,
-    TRAILER_LEN,
+    build_data_record, build_record, encode_meta, ChunkId, DataBody, Header, RecordType, Trailer, FLAG_ENCRYPTED,
+    FORMAT_VERSION, TRAILER_LEN,
 };
 use crate::reader::Archive;
 use crate::recovery;
@@ -781,11 +781,11 @@ fn worker(
         let msg = match job {
             Job::Data { seq, class, raw, chunks } => {
                 let lens: Vec<u32> = chunks.iter().map(|c| c.1).collect();
-                let enc = encode_block(&raw, &lens, class)?;
                 let raw_len = raw.len() as u64;
-                drop(raw);
-                let body = DataBody { codec: enc.codec, filter: enc.filter, raw_len, chunks, data: enc.data }.encode();
-                let bytes = build_record(RecordType::Data, seq, &body, &keys, &archive_id)?;
+                // A block stored as is becomes the record's data itself.
+                let enc = encode_block_owned(raw, &lens, class)?;
+                let body = DataBody { codec: enc.codec, filter: enc.filter, raw_len, chunks, data: Vec::new() };
+                let bytes = build_data_record(seq, &body, enc.data, &keys, &archive_id)?;
                 WriteMsg {
                     seq,
                     rtype: RecordType::Data,

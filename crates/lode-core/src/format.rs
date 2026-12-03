@@ -189,6 +189,57 @@ fn record_aad(archive_id: &[u8; 16], head32: &[u8]) -> Vec<u8> {
     a
 }
 
+/// Build a data record around `data`, the compressed block, in its own
+/// buffer: the record header and the data body's fields are put in front of
+/// it, so the record never exists twice in memory (growing a large buffer
+/// is usually a remap, not a copy).
+pub fn build_data_record(
+    seq: u64,
+    body: &DataBody,
+    mut data: Vec<u8>,
+    keys: &Keys,
+    archive_id: &[u8; 16],
+) -> Result<Vec<u8>> {
+    let enc = keys.encrypted();
+    let fields = body.encode_fields();
+    let payload_len = fields.len() + data.len() + if enc { NONCE_LEN + TAG_LEN } else { 0 };
+    let mut prefix = Vec::with_capacity(RECORD_HEADER_LEN + NONCE_LEN + fields.len());
+    prefix.extend_from_slice(&RECORD_MAGIC);
+    prefix.push(RecordType::Data as u8);
+    prefix.push(if enc { RFLAG_ENCRYPTED } else { 0 });
+    prefix.extend_from_slice(&[0u8; 6]);
+    prefix.extend_from_slice(&seq.to_le_bytes());
+    prefix.extend_from_slice(&(payload_len as u64).to_le_bytes());
+    prefix.extend_from_slice(&[0u8; 32]);
+    if enc {
+        prefix.extend_from_slice(&[0u8; NONCE_LEN]);
+    }
+    let start = prefix.len();
+    prefix.extend_from_slice(&fields);
+    let total = prefix.len() + data.len() + if enc { TAG_LEN } else { 0 };
+    let mut buf = if data.capacity() <= total + total / 8 {
+        // Close to the final size: grow in place.
+        data.reserve_exact(total - data.len());
+        data.splice(0..0, prefix);
+        data
+    } else {
+        // The compressor reserved much more than it used: an exact copy keeps
+        // records waiting to be written small.
+        let mut b = Vec::with_capacity(total);
+        b.extend_from_slice(&prefix);
+        b.extend_from_slice(&data);
+        b
+    };
+    if enc {
+        let aad = record_aad(archive_id, &buf[..32]);
+        keys.seal_in_place(&mut buf, start, &aad)?;
+    }
+    debug_assert_eq!(buf.len(), RECORD_HEADER_LEN + payload_len);
+    let h = record_hash(&buf[..32], &buf[RECORD_HEADER_LEN..]);
+    buf[32..64].copy_from_slice(&h);
+    Ok(buf)
+}
+
 /// Build a complete record (header + payload) from a plaintext body.
 pub fn build_record(rtype: RecordType, seq: u64, body: &[u8], keys: &Keys, archive_id: &[u8; 16]) -> Result<Vec<u8>> {
     let enc = keys.encrypted();
@@ -230,7 +281,19 @@ pub fn check_record(head: &[u8], payload: &[u8]) -> Result<RecordHeader> {
 
 /// Verify and (if needed) decrypt a record, returning its plaintext body.
 pub fn open_record(head: &[u8], payload: &[u8], keys: &Keys, archive_id: &[u8; 16]) -> Result<(RecordHeader, Vec<u8>)> {
-    let rh = check_record(head, payload)?;
+    open_record_owned(head, payload.to_vec(), keys, archive_id)
+}
+
+/// [`open_record`] on a payload the caller hands over: it is checked and
+/// decrypted in place and returned as the body, so no second copy of the
+/// record's size is made.
+pub fn open_record_owned(
+    head: &[u8],
+    mut payload: Vec<u8>,
+    keys: &Keys,
+    archive_id: &[u8; 16],
+) -> Result<(RecordHeader, Vec<u8>)> {
+    let rh = check_record(head, &payload)?;
     if rh.encrypted != keys.encrypted() {
         return Err(if rh.encrypted {
             Error::KeyRequired
@@ -238,13 +301,11 @@ pub fn open_record(head: &[u8], payload: &[u8], keys: &Keys, archive_id: &[u8; 1
             Error::corrupt("unencrypted record in encrypted archive")
         });
     }
-    let body = if rh.encrypted {
+    if rh.encrypted {
         let aad = record_aad(archive_id, &head[..32]);
-        keys.open(payload, &aad, &format!("record {}", rh.seq))?
-    } else {
-        payload.to_vec()
-    };
-    Ok((rh, body))
+        keys.open_in_place(&mut payload, &aad, &format!("record {}", rh.seq))?;
+    }
+    Ok((rh, payload))
 }
 
 // ---------------------------------------------------------------------------
@@ -263,7 +324,14 @@ pub struct DataBody {
 
 impl DataBody {
     pub fn encode(&self) -> Vec<u8> {
-        let mut w = ByteWriter::with_capacity(self.data.len() + 24 + self.chunks.len() * 36);
+        let mut out = self.encode_fields();
+        out.extend_from_slice(&self.data);
+        out
+    }
+
+    /// Everything of the body that comes before the compressed data.
+    fn encode_fields(&self) -> Vec<u8> {
+        let mut w = ByteWriter::with_capacity(24 + self.chunks.len() * 36);
         let (cid, cparam) = self.codec.id();
         let (fid, fparam) = self.filter.id();
         w.u8(1);
@@ -277,12 +345,18 @@ impl DataBody {
             w.raw(id);
             w.u32(*len);
         }
-        w.raw(&self.data);
         w.into_inner()
     }
 
     pub fn decode(body: &[u8]) -> Result<Self> {
-        let mut r = ByteReader::new(body);
+        Self::decode_owned(body.to_vec())
+    }
+
+    /// [`Self::decode`], keeping the compressed data in `body`'s own buffer
+    /// (the fields before it are moved out of the way, nothing is copied to
+    /// a new buffer).
+    pub fn decode_owned(mut body: Vec<u8>) -> Result<Self> {
+        let mut r = ByteReader::new(&body);
         if r.u8()? != 1 {
             return Err(Error::corrupt("unknown data block version"));
         }
@@ -311,7 +385,9 @@ impl DataBody {
         if sum != raw_len {
             return Err(Error::corrupt("chunk table does not add up to block size"));
         }
-        Ok(Self { codec, filter, raw_len, chunks, data: r.rest().to_vec() })
+        let start = body.len() - r.remaining();
+        body.drain(..start);
+        Ok(Self { codec, filter, raw_len, chunks, data: body })
     }
 }
 
@@ -427,6 +503,29 @@ impl Trailer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_record_built_in_place_matches() {
+        let body = DataBody {
+            codec: Codec::Zstd { level: 3 },
+            filter: Filter::Delta(4),
+            raw_len: 10,
+            chunks: vec![([7u8; 32], 4), ([9u8; 32], 6)],
+            data: b"compressed".to_vec(),
+        };
+        let id = [3u8; 16];
+        // Unencrypted: byte for byte the same as building from the encoded body.
+        let plain = Keys::plain();
+        let a = build_data_record(5, &body, body.data.clone(), &plain, &id).unwrap();
+        assert_eq!(a, build_record(RecordType::Data, 5, &body.encode(), &plain, &id).unwrap());
+        // Encrypted (random nonce): opens to the same body.
+        let keys = Keys::from_data_key(&crate::crypto::DataKey::generate().unwrap());
+        let r = build_data_record(5, &body, body.data.clone(), &keys, &id).unwrap();
+        let (rh, got) = open_record(&r[..64], &r[64..], &keys, &id).unwrap();
+        assert_eq!((rh.seq, rh.rtype), (5, RecordType::Data));
+        assert_eq!(got, body.encode());
+        assert_eq!(DataBody::decode_owned(got).unwrap().data, body.data);
+    }
     use crate::crypto::{DataKey, KdfParams};
 
     #[test]

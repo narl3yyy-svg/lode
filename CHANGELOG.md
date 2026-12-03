@@ -95,6 +95,31 @@ number, documented in [docs/FORMAT.md](docs/FORMAT.md).
   damaged. It now rebuilds the header from the archive's trailer and repairs as usual.
   Both problems were found by the new `repair` fuzz target.
 
+### Performance
+- Lode uses much less memory. Peak memory on a 717 MiB folder (20 threads):
+
+  | | before | after |
+  |---|---|---|
+  | `lode extract` | 873 MiB | 264 MiB |
+  | `lode extract`, encrypted | 911 MiB | 260 MiB |
+  | `lode verify` | 637 MiB | 243 MiB (and about 10 % faster) |
+  | `lode create` | 870 MiB | 641 MiB |
+  | desktop app, extracting | 1022 MiB, all kept afterwards | 420 MiB, back to 170 MiB |
+
+  Creating and extracting run at the same speed as before.
+  Records are read, checked, decrypted and decoded in place instead of copied at each
+  step; a block stored as is becomes its own output. Extraction and verification run as
+  many blocks at once as fit in 512 MiB, and extraction keeps a block only until its last
+  use instead of filling the archive's cache (now 64 MiB, was 512 MiB, which the desktop
+  app kept for as long as an archive was open). Compression no longer copies a block that
+  needs no filter, and recovery data is computed in smaller batches.
+- Large buffers go straight back to the system when freed (glibc otherwise kept hundreds
+  of MiB in per-thread pools), and the desktop app returns free memory after every job.
+- Valgrind finds no memory leaks in any command. The one thread that ran for a program's
+  whole life, watching for Ctrl-C, is gone: the signal handler sets the flag itself.
+  Extraction now waits for its read-ahead thread, so nothing keeps reading the archive
+  after an extraction ends or fails.
+
 ### Changed
 - SECURITY.md lists 0.6.x as the supported version.
 - Fuzzing runs every night in CI: every target for 10 minutes, keeping its corpus. New

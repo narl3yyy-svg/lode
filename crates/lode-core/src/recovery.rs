@@ -40,7 +40,7 @@ const GROUP: usize = 256;
 const GROUP_BYTES: u64 = (GROUP * ENTRY + 32) as u64;
 const MAX_SHARDS_PER_STRIPE: u64 = 1024;
 const STRIPE_MEMORY: u64 = 64 << 20;
-const BATCH_MEMORY: u64 = 256 << 20;
+const BATCH_MEMORY: u64 = 128 << 20;
 
 type ShardHash = [u8; ENTRY];
 /// Shards of one stripe, each with whether it was fully present on disk.

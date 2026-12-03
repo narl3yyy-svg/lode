@@ -651,6 +651,51 @@ pub fn exit_now(code: i32) -> ! {
     unsafe { _exit(code) }
 }
 
+/// Have the C library's allocator hand buffers of 4 MiB and more straight
+/// back to the system when they are freed. By default glibc raises this
+/// threshold as a program frees large buffers, and then keeps that memory in
+/// its per-thread pools: with Lode's 16 MiB blocks decoded and compressed on
+/// many threads, that was a quarter or more of the peak memory. Call once at
+/// start, before other threads exist. Does nothing where `mallopt` does not
+/// exist (musl), or when `MALLOC_MMAP_THRESHOLD_` is set.
+pub fn tune_allocator() {
+    const M_MMAP_THRESHOLD: c_int = -3;
+    // A threshold the user set for glibc wins.
+    if std::env::var_os("MALLOC_MMAP_THRESHOLD_").is_some() {
+        return;
+    }
+    // SAFETY: RTLD_DEFAULT (a null handle) searches the loaded program; the
+    // name is NUL-terminated.
+    let p = unsafe { dlsym(std::ptr::null_mut(), c"mallopt".as_ptr()) };
+    if !p.is_null() {
+        // SAFETY: glibc's `int mallopt(int param, int value)`.
+        let mallopt = unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn(c_int, c_int) -> c_int>(p) };
+        // SAFETY: a documented parameter with a valid value.
+        unsafe { mallopt(M_MMAP_THRESHOLD, 4 << 20) };
+    }
+}
+
+/// Give memory the C library's allocator keeps after a large job back to
+/// the system. glibc holds on to freed memory for reuse (hundreds of MiB
+/// after extracting or creating a big archive); a long-running program such
+/// as the desktop app calls this when a job ends. Does nothing where
+/// `malloc_trim` does not exist (musl).
+pub fn release_free_memory() {
+    type Trim = unsafe extern "C" fn(usize) -> c_int;
+    static TRIM: std::sync::OnceLock<Option<Trim>> = std::sync::OnceLock::new();
+    let trim = TRIM.get_or_init(|| {
+        // SAFETY: RTLD_DEFAULT (a null handle) searches the loaded program;
+        // the name is NUL-terminated.
+        let p = unsafe { dlsym(std::ptr::null_mut(), c"malloc_trim".as_ptr()) };
+        // SAFETY: glibc's `int malloc_trim(size_t pad)`.
+        (!p.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, Trim>(p) })
+    });
+    if let Some(f) = trim {
+        // SAFETY: malloc_trim is thread-safe and only releases free pages.
+        unsafe { f(0) };
+    }
+}
+
 /// A shared library loaded at run time.
 pub struct Library(*mut c_void);
 
@@ -691,6 +736,16 @@ mod tests {
     use super::*;
     use std::os::fd::AsFd;
     use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn release_free_memory_runs() {
+        let v = vec![1u8; 64 << 20];
+        drop(std::hint::black_box(v));
+        release_free_memory();
+        release_free_memory();
+        tune_allocator();
+        drop(std::hint::black_box(vec![1u8; 8 << 20]));
+    }
 
     #[test]
     fn stat_mode_matches_std() {

@@ -8,12 +8,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::catalog::{decode_catalog, ChunkRef, Entry, Index, Kind, RecordInfo, Segment};
-use crate::codec::decode_block;
+use crate::codec::decode_block_owned;
 use crate::crypto::{unlock, Credential, DataKey, Keys};
 use crate::error::{Error, IoContext, Result};
 use crate::format::{
-    decode_meta, open_record, DataBody, Header, RecordHeader, RecordType, Trailer, MAX_HEADER_LEN, RECORD_HEADER_LEN,
-    TRAILER_LEN, TRAILER_MAGIC,
+    decode_meta, open_record, open_record_owned, DataBody, Header, RecordHeader, RecordType, Trailer, MAX_HEADER_LEN,
+    RECORD_HEADER_LEN, TRAILER_LEN, TRAILER_MAGIC,
 };
 
 /// A decoded data block.
@@ -36,6 +36,11 @@ impl Block {
         Ok(&self.raw[a..b])
     }
 }
+
+/// Decoded blocks kept per open archive for reads of single files (preview,
+/// `cat`, the mounted view): four default-size blocks. Extraction and
+/// verification manage their own blocks and do not fill it.
+const BLOCK_CACHE_BYTES: usize = 64 << 20;
 
 struct BlockCache {
     map: HashMap<u64, Arc<Block>>,
@@ -262,7 +267,12 @@ impl Archive {
             trailer,
             index,
             by_seq,
-            cache: Mutex::new(BlockCache { map: HashMap::new(), order: VecDeque::new(), bytes: 0, cap: 512 << 20 }),
+            cache: Mutex::new(BlockCache {
+                map: HashMap::new(),
+                order: VecDeque::new(),
+                bytes: 0,
+                cap: BLOCK_CACHE_BYTES,
+            }),
             root_hash,
             notes,
         })
@@ -291,7 +301,12 @@ impl Archive {
             data_key: None,
             index,
             by_seq,
-            cache: Mutex::new(BlockCache { map: HashMap::new(), order: VecDeque::new(), bytes: 0, cap: 512 << 20 }),
+            cache: Mutex::new(BlockCache {
+                map: HashMap::new(),
+                order: VecDeque::new(),
+                bytes: 0,
+                cap: BLOCK_CACHE_BYTES,
+            }),
             root_hash: [0; 32],
             notes: Vec::new(),
         })
@@ -349,9 +364,15 @@ impl Archive {
 
     /// Read and authenticate a record listed in the index.
     pub fn read_record(&self, info: &RecordInfo) -> Result<(RecordHeader, Vec<u8>)> {
-        let buf = read_at(&self.file, info.offset, info.len as usize)?;
-        let (rh, body) =
-            open_record(&buf[..RECORD_HEADER_LEN], &buf[RECORD_HEADER_LEN..], &self.keys, &self.header.archive_id)?;
+        // Header and payload are read separately, so the payload buffer is
+        // checked, decrypted and returned without being copied.
+        let len = info.len as usize;
+        if len < RECORD_HEADER_LEN {
+            return Err(Error::corrupt(format!("record {} is too short", info.seq)));
+        }
+        let head = read_at(&self.file, info.offset, RECORD_HEADER_LEN)?;
+        let payload = read_at(&self.file, info.offset + RECORD_HEADER_LEN as u64, len - RECORD_HEADER_LEN)?;
+        let (rh, body) = open_record_owned(&head, payload, &self.keys, &self.header.archive_id)?;
         if rh.seq != info.seq || rh.rtype != info.rtype || rh.hash != info.hash {
             return Err(Error::corrupt(format!("record {} does not match the index", info.seq)));
         }
@@ -404,6 +425,17 @@ impl Archive {
         Ok(slots.into_iter().flatten().collect())
     }
 
+    /// The largest decoded block size in the archive (for memory budgets).
+    pub fn max_block_raw(&self) -> usize {
+        self.index
+            .records
+            .iter()
+            .filter_map(|r| r.data.as_ref().map(|d| d.raw_len as usize))
+            .max()
+            .unwrap_or(0)
+            .min(crate::codec::MAX_BLOCK_RAW)
+    }
+
     /// Decode a data block, verifying every chunk against its identifier.
     pub fn load_block(&self, seq: u64) -> Result<Block> {
         let info = self.record(seq)?;
@@ -411,15 +443,14 @@ impl Archive {
             return Err(Error::corrupt(format!("record {seq} is not a data block")));
         }
         let (_, body) = self.read_record(info)?;
-        let db = DataBody::decode(&body)?;
-        drop(body);
+        let db = DataBody::decode_owned(body)?;
         if let Some(d) = &info.data {
             if d.chunks != db.chunks {
                 return Err(Error::corrupt(format!("block {seq}: chunk table differs from index")));
             }
         }
         let lens: Vec<u32> = db.chunks.iter().map(|c| c.1).collect();
-        let raw = decode_block(db.codec, db.filter, &db.data, db.raw_len as usize, &lens)?;
+        let raw = decode_block_owned(db.codec, db.filter, db.data, db.raw_len as usize, &lens)?;
         let mut offsets = Vec::with_capacity(lens.len() + 1);
         let mut off = 0usize;
         offsets.push(0);

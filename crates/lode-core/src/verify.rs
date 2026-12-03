@@ -37,7 +37,9 @@ impl VerifyReport {
 pub fn verify(archive: &Archive, progress: Option<&AtomicU64>) -> Result<VerifyReport> {
     let idx = archive.index();
     let mut rep = VerifyReport { records: idx.records.len() as u64, ..Default::default() };
-    let results: Vec<(u64, std::result::Result<u64, String>)> = crate::par::map(&idx.records, |r| {
+    // About two blocks per worker (stored and decoded) within the read budget.
+    let workers = crate::par::workers_for(crate::par::READ_MEMORY, 2 * archive.max_block_raw());
+    let results: Vec<(u64, std::result::Result<u64, String>)> = crate::par::map_with(&idx.records, workers, |r| {
         let res = match r.rtype {
             RecordType::Data => archive.load_block(r.seq).map(|b| b.raw.len() as u64),
             RecordType::Catalog => archive.catalog(r.seq).map(|_| 0),

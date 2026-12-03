@@ -841,6 +841,9 @@ impl LodeApp {
         if let Some(job) = &self.job {
             if let Some(out) = job.poll() {
                 self.job = None;
+                // The job's buffers are free; give them back to the system
+                // rather than keeping them while the app stays open.
+                lode::sys::release_free_memory();
                 let is_wrong_pw = matches!(out, Outcome::WrongPassword);
                 self.handle_outcome(ctx, out);
                 if is_wrong_pw {

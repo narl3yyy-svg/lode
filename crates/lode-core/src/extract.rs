@@ -86,17 +86,52 @@ pub fn safe_components(path: &[u8]) -> Result<Vec<&[u8]>> {
     Ok(comps)
 }
 
+/// Decoded blocks for one extraction. A background thread decodes blocks in
+/// the order files first need them; each block is kept only while chunks of
+/// it remain to be written, so memory stays bounded by the work in flight.
+/// The archive's shared block cache is left alone: an extraction must not
+/// leave hundreds of megabytes behind in an archive that stays open (the
+/// desktop app keeps it open to browse).
 struct Prefetch {
     rx: Option<Receiver<(u64, Result<Arc<Block>>)>>,
+    /// Blocks received and still needed.
+    held: HashMap<u64, Arc<Block>>,
+    held_bytes: usize,
+    /// Chunk reads each block still has to serve.
+    uses: HashMap<u64, usize>,
+    /// The thread decoding ahead; joined on drop, so no decoding (and no
+    /// memory or open archive) outlives the extraction.
+    producer: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Prefetch {
+    fn drop(&mut self) {
+        // Closing the channel stops the producer after its current window.
+        self.rx = None;
+        if let Some(h) = self.producer.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 impl Prefetch {
-    fn start(archive: Arc<Archive>, order: Vec<u64>, window: usize) -> Self {
-        let window = window.max(1);
-        let (tx, rx) = sync_channel(window);
-        std::thread::spawn(move || {
+    fn start(archive: Arc<Archive>, entries: &[Entry], threads: usize) -> Self {
+        let order = Archive::block_order(entries);
+        let mut uses: HashMap<u64, usize> = HashMap::new();
+        for e in entries.iter().filter(|e| e.kind() == Kind::File) {
+            for s in &e.segments {
+                if let Segment::Chunk(r) = s {
+                    *uses.entry(r.block).or_default() += 1;
+                }
+            }
+        }
+        // Decoding needs about two blocks per worker; keep within the read budget.
+        let per_block = archive.max_block_raw().max(1);
+        let window = crate::par::workers_for(crate::par::READ_MEMORY, 2 * per_block).min(threads.max(1));
+        let (tx, rx) = sync_channel(1);
+        let producer = std::thread::spawn(move || {
             for w in order.chunks(window) {
-                let res: Vec<_> = crate::par::map(w, |&s| (s, archive.load_block(s).map(Arc::new)));
+                let res: Vec<_> = crate::par::map_with(w, window, |&s| (s, archive.load_block(s).map(Arc::new)));
                 for r in res {
                     if tx.send(r).is_err() {
                         return;
@@ -104,29 +139,60 @@ impl Prefetch {
                 }
             }
         });
-        Self { rx: Some(rx) }
+        Self { rx: Some(rx), held: HashMap::new(), held_bytes: 0, uses, producer: Some(producer) }
+    }
+
+    fn keep(&mut self, seq: u64, b: &Arc<Block>) {
+        if self.uses.get(&seq).copied().unwrap_or(0) > 0 && !self.held.contains_key(&seq) {
+            self.held_bytes += b.raw.len();
+            self.held.insert(seq, Arc::clone(b));
+        }
     }
 
     fn get(&mut self, archive: &Archive, seq: u64) -> Result<Arc<Block>> {
-        if let Some(b) = archive.cached(seq) {
-            return Ok(b);
+        if let Some(b) = self.held.get(&seq) {
+            return Ok(Arc::clone(b));
         }
         while let Some(rx) = &self.rx {
             match rx.recv() {
                 Ok((s, r)) => {
                     if s == seq {
                         let b = r?;
-                        archive.cache_block(s, Arc::clone(&b));
+                        self.keep(s, &b);
                         return Ok(b);
                     }
                     if let Ok(b) = r {
-                        archive.cache_block(s, b);
+                        self.keep(s, &b);
                     }
                 }
                 Err(_) => self.rx = None,
             }
         }
-        archive.block(seq)
+        // Not prefetched (or dropped to save memory): decode it now.
+        let b = Arc::new(archive.load_block(seq)?);
+        self.keep(seq, &b);
+        Ok(b)
+    }
+
+    /// One chunk of `seq` was written: drop the block after its last use.
+    fn release(&mut self, seq: u64) {
+        let left = self.uses.get_mut(&seq).map(|n| {
+            *n = n.saturating_sub(1);
+            *n
+        });
+        if left.unwrap_or(0) == 0 {
+            if let Some(b) = self.held.remove(&seq) {
+                self.held_bytes -= b.raw.len();
+            }
+        }
+        // Blocks needed again only much later (deduplicated files far apart)
+        // are dropped when too many pile up, and decoded again when needed.
+        while self.held_bytes > crate::par::READ_MEMORY {
+            let Some(&victim) = self.held.keys().next() else { break };
+            if let Some(b) = self.held.remove(&victim) {
+                self.held_bytes -= b.raw.len();
+            }
+        }
     }
 }
 
@@ -279,6 +345,8 @@ impl Ctx {
                             if let Some(p) = &self.opts.progress {
                                 p.bytes_written.fetch_add(data.len() as u64, Ordering::Relaxed);
                             }
+                            drop(b);
+                            pf.release(r.block);
                         }
                         Err(err) if self.opts.keep_going => {
                             missing += u64::from(r.len);
@@ -468,8 +536,7 @@ pub fn extract(
         damaged: 0,
         damaged_paths: Default::default(),
     };
-    let order = Archive::block_order(entries);
-    let mut pf = Prefetch::start(Arc::clone(archive), order, threads);
+    let mut pf = Prefetch::start(Arc::clone(archive), entries, threads);
     let cancelled = || opts.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed));
 
     // Pass 1: directories, files, symlinks and special files in archive order.

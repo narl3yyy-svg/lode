@@ -761,26 +761,24 @@ fn parse_cli() -> Result<Option<(bool, Cmd)>> {
 // ---------------------------------------------------------------------------
 
 static CANCEL: AtomicBool = AtomicBool::new(false);
+/// The flag the library polls; set directly by the signal handler.
+static CANCEL_FLAG: std::sync::OnceLock<Arc<AtomicBool>> = std::sync::OnceLock::new();
 
 extern "C" fn on_sigint(_: std::ffi::c_int) {
     if CANCEL.swap(true, Ordering::SeqCst) {
         // Second Ctrl-C: leave immediately.
         lode::sys::exit_now(130);
     }
+    // Only atomic operations here (no locks, no allocation): safe in a
+    // signal handler. The flag is set before the handler is installed.
+    if let Some(f) = CANCEL_FLAG.get() {
+        f.store(true, Ordering::SeqCst);
+    }
 }
 
 fn install_signal_handler() -> Arc<AtomicBool> {
-    // The handler only touches an atomic and calls _exit.
+    let flag = Arc::clone(CANCEL_FLAG.get_or_init(|| Arc::new(AtomicBool::new(false))));
     lode::sys::on_interrupt(on_sigint);
-    let flag = Arc::new(AtomicBool::new(false));
-    let f = Arc::clone(&flag);
-    std::thread::spawn(move || loop {
-        if CANCEL.load(Ordering::SeqCst) {
-            f.store(true, Ordering::SeqCst);
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    });
     flag
 }
 
@@ -1766,6 +1764,7 @@ fn cmd_keygen(a: KeygenArgs) -> Result<()> {
 }
 
 fn main() -> ExitCode {
+    lode::sys::tune_allocator();
     let (quiet, cmd) = match parse_cli() {
         Ok(Some(c)) => c,
         Ok(None) => return ExitCode::SUCCESS,

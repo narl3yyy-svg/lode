@@ -7,10 +7,26 @@ pub fn threads() -> usize {
     std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
 }
 
+/// Memory that reading an archive (verify, extract) may use for blocks in
+/// flight. Each worker holds about one compressed and one decoded block, so
+/// this bounds the number of workers on machines with many cores.
+pub const READ_MEMORY: usize = 512 << 20;
+
+/// How many workers fit in `budget` bytes when each needs `per_worker`
+/// bytes: at least 1, at most one per core.
+pub fn workers_for(budget: usize, per_worker: usize) -> usize {
+    (budget / per_worker.max(1)).clamp(1, threads())
+}
+
 /// `items.iter().map(f).collect()`, computed in parallel; the results keep
 /// the order of `items`. A panic in `f` is propagated.
 pub fn map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let workers = threads().min(items.len());
+    map_with(items, threads(), f)
+}
+
+/// [`map`] with at most `workers` threads.
+pub fn map_with<T: Sync, R: Send>(items: &[T], workers: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let workers = workers.min(items.len());
     if workers <= 1 {
         return items.iter().map(f).collect();
     }
