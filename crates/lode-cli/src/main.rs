@@ -1161,9 +1161,14 @@ fn cmd_compact(archive: &Path, keys: &KeyArgs, quiet: bool, cancel: Arc<AtomicBo
     Ok(())
 }
 
-/// True if `path` is not a Lode archive but libarchive can read it.
+/// True if `path` is not a Lode archive but libarchive can read it. A file
+/// named `.lode` is always read as Lode: if it is damaged beyond recognition,
+/// the error should say so (and point to repair) rather than let libarchive
+/// make sense of the remains (512 zero bytes are an empty tar archive).
 fn is_foreign(path: &Path) -> bool {
-    matches!(lode::reader::probe(path), Err(lode::Error::NotAnArchive)) && lode::foreign::available()
+    !lode::foreign::named_lode(path)
+        && matches!(lode::reader::probe(path), Err(lode::Error::NotAnArchive))
+        && lode::foreign::available()
 }
 
 fn matches_patterns(path: &[u8], patterns: &[String]) -> bool {
@@ -1774,6 +1779,8 @@ fn main() -> ExitCode {
         }
     };
     let cancel = install_signal_handler();
+    // Where damage stops a command, point to the commands that deal with it.
+    let damage_hint = !matches!(cmd, Cmd::Verify(_) | Cmd::Repair(_) | Cmd::Salvage(_));
     let r: Result<ExitCode> = match cmd {
         Cmd::Create(a) => cmd_create(a, quiet, cancel).map(|_| ExitCode::SUCCESS),
         Cmd::Append(a) => cmd_append(a, quiet, cancel).map(|_| ExitCode::SUCCESS),
@@ -1806,6 +1813,12 @@ fn main() -> ExitCode {
                 return ExitCode::from(130);
             }
             eprintln!("lode: {e}");
+            if damage_hint && e.is_corrupt() {
+                eprintln!(
+                    "lode: the archive is damaged. `lode verify` shows where and whether `lode repair` \
+                     can fix it from its recovery data; `lode salvage` recovers every file still readable."
+                );
+            }
             ExitCode::FAILURE
         }
     }

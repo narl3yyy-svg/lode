@@ -118,13 +118,29 @@ pub fn probe(path: &Path) -> Result<Header> {
     let len = file.metadata()?.len();
     match read_header_at(&file, 0, len) {
         Ok(h) => Ok(h),
-        Err(Error::NotAnArchive) => Err(Error::NotAnArchive),
+        Err(Error::NotAnArchive) => {
+            // No Lode magic at the start: either another kind of file, or an
+            // archive whose first bytes were damaged. Only the last bytes are
+            // read to tell (a full search would read all of a large ISO or
+            // zip): an intact final trailer names the header copy.
+            match final_trailer(&file, len) {
+                Some(t) => read_header_at(&file, t.header_copy_offset, len).map_err(|_| Error::NotAnArchive),
+                None => Err(Error::NotAnArchive),
+            }
+        }
         Err(e) => {
             // Damaged primary header: try the copy referenced by the trailer.
             let t = find_trailer(&file, len, None).map_err(|_| e)?;
             read_header_at(&file, t.header_copy_offset, len)
         }
     }
+}
+
+/// The trailer in the last bytes of the file, if it is intact.
+fn final_trailer(file: &File, len: u64) -> Option<Trailer> {
+    let at = len.checked_sub(TRAILER_LEN as u64)?;
+    let t = Trailer::decode(&read_at(file, at, TRAILER_LEN).ok()?).ok()?;
+    (trailer_plausible(&t, len) && index_record_ok(file, &t)).then_some(t)
 }
 
 fn trailer_plausible(t: &Trailer, file_len: u64) -> bool {

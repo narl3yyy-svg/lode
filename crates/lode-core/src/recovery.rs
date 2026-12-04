@@ -268,6 +268,57 @@ fn read_batch(file: &File, l: &Layout, s0: u64, s1: u64) -> io::Result<Vec<Strip
     Ok(stripes)
 }
 
+/// Whether the protected region checks out by the archive's own checksums,
+/// without any key: the file header, then records, header copies and
+/// trailers back to back up to the end, each with an intact checksum. Used
+/// where the recovery data cannot vouch for some data by itself (both copies
+/// of its shard hashes lost), before trusting that data to rebuild parity and
+/// hashes.
+pub fn protected_region_intact(file: &File, protected_len: u64) -> bool {
+    use crate::format::{
+        check_record, Header, RecordHeader, FILE_MAGIC, MAX_HEADER_LEN, RECORD_HEADER_LEN, RECORD_MAGIC, TRAILER_MAGIC,
+    };
+    // A file header (at the start, and its copy before each trailer): its length.
+    let header_at = |pos: u64| -> Option<u64> {
+        let b = read_partial(file, pos, MAX_HEADER_LEN.min((protected_len - pos) as usize)).ok()?;
+        let len = Header::peek_len(&b).ok()?;
+        Header::decode(b.get(..len)?).ok()?;
+        Some(len as u64)
+    };
+    let Some(mut pos) = (protected_len > 0).then(|| header_at(0)).flatten() else { return false };
+    while pos < protected_len {
+        let Ok(head) = read_partial(file, pos, RECORD_HEADER_LEN.min((protected_len - pos) as usize)) else {
+            return false;
+        };
+        if head.starts_with(&TRAILER_MAGIC) {
+            let Ok(t) = read_partial(file, pos, TRAILER_LEN) else { return false };
+            if t.len() < TRAILER_LEN || Trailer::decode(&t).is_err() {
+                return false;
+            }
+            pos += TRAILER_LEN as u64;
+            continue;
+        }
+        if head.starts_with(&FILE_MAGIC) {
+            let Some(len) = header_at(pos) else { return false };
+            pos += len;
+            continue;
+        }
+        if !head.starts_with(&RECORD_MAGIC) {
+            return false;
+        }
+        let Ok(rh) = RecordHeader::parse(&head) else { return false };
+        let Some(end) = pos.checked_add(rh.total_len()).filter(|&e| e <= protected_len) else { return false };
+        // Records are read one at a time; a data record is a few MiB at most.
+        let Ok(buf) = read_partial(file, pos, (end - pos) as usize) else { return false };
+        let complete = buf.len() as u64 == end - pos;
+        if !complete || check_record(&buf[..RECORD_HEADER_LEN], &buf[RECORD_HEADER_LEN..]).is_err() {
+            return false;
+        }
+        pos = end;
+    }
+    pos == protected_len
+}
+
 /// Append recovery data to an archive whose protected region ends with
 /// `trailer`. Returns the final trailer that was written.
 pub fn protect(file: &mut File, trailer: &Trailer, ppm: u32) -> Result<Trailer> {
@@ -510,6 +561,8 @@ pub fn check(file: &File, repair: bool) -> Result<RepairReport> {
     let parity_off = l.parity_offset();
     let batch = l.batch_stripes();
     let mut new_parity_hashes: Vec<(u64, ShardHash)> = Vec::new();
+    // Stripes with data no shard hash vouches for (see below).
+    let mut deferred: Vec<u64> = Vec::new();
     let mut s0 = 0;
     while s0 < l.s {
         let s1 = (s0 + batch).min(l.s);
@@ -601,6 +654,12 @@ pub fn check(file: &File, repair: bool) -> Result<RepairReport> {
                     rep.unrecoverable_stripes += 1;
                     continue;
                 }
+                // Parity agrees, but parity alone is a weak witness: with one
+                // parity shard, the same change at the same place in two data
+                // shards cancels out. Decide once everything else is repaired,
+                // by the archive's own checksums.
+                deferred.push(st);
+                continue;
             }
             if bad_par > 0 {
                 // Data is complete and checked now: regenerate parity.
@@ -627,6 +686,47 @@ pub fn check(file: &File, repair: bool) -> Result<RepairReport> {
             }
         }
         s0 = s1;
+    }
+
+    // Stripes whose data only parity could check: trust them, and rebuild
+    // their parity and hashes from them, only if the whole protected region
+    // passes the archive's own checksums (with every verified repair above
+    // already written). Otherwise nothing can tell which shard is wrong: they
+    // are reported, and their stored parity and hashes are left as they are.
+    if !deferred.is_empty() {
+        if protected_region_intact(file, l.protected_len) {
+            for &st in &deferred {
+                let restored: Vec<Vec<u8>> =
+                    read_batch(file, &l, st, st + 1)?.remove(0).into_iter().map(|(s, _)| s).collect();
+                let count = restored.len();
+                let pcount = l.parity(st) as usize;
+                let refs: Vec<&[u8]> = restored.iter().map(|s| s.as_slice()).collect();
+                let fresh = crate::rs::encode(count, pcount, &refs)?;
+                for (j, sh) in fresh.iter().enumerate() {
+                    let pos = l.parity_pos(st, j as u64);
+                    let buf = read_partial(file, parity_off + pos * l.shard, l.shard as usize)?;
+                    let full = buf.len() as u64 == l.shard;
+                    let state = table[(l.n + pos) as usize].map(|h| full && shard_hash(&buf) == h);
+                    if state != Some(true) {
+                        new_parity_hashes.push((l.n + pos, shard_hash(sh)));
+                        if repair {
+                            file.write_all_at(sh, parity_off + pos * l.shard)?;
+                            if state == Some(false) {
+                                rep.repaired_shards += 1;
+                            }
+                        }
+                    }
+                }
+                for (k, sh) in restored.iter().enumerate() {
+                    let idx = (k as u64 * l.s + st) as usize;
+                    if table[idx].is_none() {
+                        new_parity_hashes.push((idx as u64, shard_hash(sh)));
+                    }
+                }
+            }
+        } else {
+            rep.unrecoverable_stripes += deferred.len() as u64;
+        }
     }
 
     if repair && rep.metadata_damaged && rep.unrecoverable_stripes == 0 {

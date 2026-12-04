@@ -541,7 +541,7 @@ impl LodeApp {
                 self.pending = Some(purpose);
                 self.job = Some(jobs::open(ctx, path, Vec::new()));
             }
-            Err(lode::Error::NotAnArchive) if lode::foreign::available() => {
+            Err(lode::Error::NotAnArchive) if lode::foreign::available() && !lode::foreign::named_lode(&path) => {
                 // zip, 7z, rar, tar.*, iso, ...: read with libarchive.
                 self.pending = Some(purpose);
                 self.job = Some(jobs::open_foreign(ctx, path, None));

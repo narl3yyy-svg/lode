@@ -19,6 +19,11 @@ impl Error {
     pub fn is_cancelled(&self) -> bool {
         matches!(self.lode, Some(lode::Error::Cancelled))
     }
+
+    /// The archive's contents are damaged (not a missing key or file).
+    pub fn is_corrupt(&self) -> bool {
+        matches!(self.lode, Some(lode::Error::Corrupt(_)))
+    }
 }
 
 impl fmt::Display for Error {

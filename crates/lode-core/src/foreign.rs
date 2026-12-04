@@ -95,6 +95,14 @@ fn lib() -> Option<&'static Lib> {
     .as_ref()
 }
 
+/// Whether the file is named as a Lode archive (`.lode`, any case). Such a
+/// file is never handed to libarchive, even when damaged beyond recognition:
+/// libarchive could take what is left for something else (512 zero bytes
+/// are an empty tar archive) and report a successful extraction of nothing.
+pub fn named_lode(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lode"))
+}
+
 /// Whether other archive formats can be read on this system.
 pub fn available() -> bool {
     lib().is_some()

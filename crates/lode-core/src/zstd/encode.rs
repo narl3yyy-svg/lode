@@ -1,8 +1,9 @@
 //! Zstandard compression, Lode's own encoder.
 //!
 //! It writes standard frames (RFC 8878) that any zstd decoder reads. Matches
-//! are found with hash tables (fast levels) or hash chains with lazy
-//! evaluation and repeat offsets (higher levels); literals are Huffman coded
+//! are found with hash tables (fast levels), hash chains (middle levels) or a
+//! binary tree (level 12 and up), with lazy evaluation and repeat offsets
+//! from level 3 on; literals are Huffman coded
 //! and sequences FSE coded with tables chosen per block by estimated cost.
 
 use super::fse::{LL_DEFAULT, ML_DEFAULT, OF_DEFAULT};
@@ -683,8 +684,12 @@ struct Strategy {
     chain_log: u32,
     search_depth: u32,
     min_match: usize,
-    /// Stop searching when a match this long is found.
+    /// Stop searching when a match this long is found. In a tree, matches
+    /// this long count as equal (the new position replaces the old one).
     target: usize,
+    /// Find matches with a binary tree instead of a hash chain (level 12
+    /// and up, unless the data has very few distinct bytes).
+    tree: bool,
 }
 
 fn strategy(level: i32) -> Strategy {
@@ -695,6 +700,7 @@ fn strategy(level: i32) -> Strategy {
         search_depth,
         min_match,
         target,
+        tree: level >= 12,
     };
     match level {
         ..=1 => s(0, 16, 0, 0, 6, 0),
@@ -743,21 +749,23 @@ fn hash(d: &[u8], i: usize, log: u32, min_match: usize) -> usize {
     }
 }
 
-/// Length of the common prefix of d[a..] and d[b..], b < limit.
+/// Length of the common prefix of d[a..] and d[b..], a < b <= limit.
 #[inline(always)]
 fn common(d: &[u8], a: usize, b: usize, limit: usize) -> usize {
-    let mut n = 0;
-    while b + n + 8 <= limit {
-        let x = read64(d, a + n) ^ read64(d, b + n);
-        if x != 0 {
-            return n + (x.trailing_zeros() / 8) as usize;
+    let n = limit - b;
+    let (x, y) = (&d[a..a + n], &d[b..limit]);
+    let mut i = 0;
+    for (p, q) in x.chunks_exact(8).zip(y.chunks_exact(8)) {
+        let v = u64::from_le_bytes(p.try_into().unwrap()) ^ u64::from_le_bytes(q.try_into().unwrap());
+        if v != 0 {
+            return i + (v.trailing_zeros() / 8) as usize;
         }
-        n += 8;
+        i += 8;
     }
-    while b + n < limit && d[a + n] == d[b + n] {
-        n += 1;
+    while i < n && x[i] == y[i] {
+        i += 1;
     }
-    n
+    i
 }
 
 /// Repeat offsets and the sequences of the block being built.
@@ -814,13 +822,45 @@ struct Matcher {
 
 const NONE: u32 = u32::MAX;
 
+/// Whether four byte values make up at least 90 % of `data` (sampled).
+fn few_symbols(data: &[u8]) -> bool {
+    let step = (data.len() / 65536).max(1);
+    let mut counts = [0u32; 256];
+    let mut n = 0u32;
+    for &b in data.iter().step_by(step) {
+        counts[b as usize] += 1;
+        n += 1;
+    }
+    counts.sort_unstable_by(|a, b| b.cmp(a));
+    let top: u32 = counts[..4].iter().sum();
+    top as u64 * 10 >= n as u64 * 9
+}
+
+/// Link 1 of a position added to the tree but not yet sorted.
+const UNSORTED: u32 = u32::MAX - 1;
+/// A tree link slot that is not written.
+const DROP: usize = usize::MAX;
+
 impl Matcher {
-    fn new(level: i32, input_len: usize) -> Self {
+    fn new(level: i32, data: &[u8]) -> Self {
+        let input_len = data.len();
         let mut s = strategy(level);
+        if s.tree && few_symbols(data) {
+            // DNA, sparse disk images and the like: a tree sorts nearly every
+            // position at high cost there, while a chain rejects candidates
+            // cheaply.
+            s.tree = false;
+        }
+        if s.tree {
+            // A tree compares candidates in content order, so it needs far
+            // fewer of them than a chain does in order of distance.
+            s.search_depth /= 2;
+        }
         // No point in tables larger than the input.
         let fit = (usize::BITS - input_len.max(1 << 10).leading_zeros()).max(10);
         s.hash_log = s.hash_log.min(fit + 1);
         s.chain_log = s.chain_log.min(fit);
+        // A tree keeps two links per position in the same space.
         let chain = if s.kind > 0 { vec![NONE; 1 << s.chain_log] } else { Vec::new() };
         Self { head: vec![NONE; 1 << s.hash_log], chain, s, next_insert: 0 }
     }
@@ -846,6 +886,9 @@ impl Matcher {
     fn find(&mut self, d: &[u8], i: usize, limit: usize) -> (usize, u32) {
         if i + 8 > d.len() {
             return (0, 0);
+        }
+        if self.s.tree {
+            return self.tree_find(d, i, limit);
         }
         self.insert_until(d, i);
         let h = hash(d, i, self.s.hash_log, self.s.min_match);
@@ -895,6 +938,209 @@ impl Matcher {
             (0, 0)
         } else {
             best
+        }
+    }
+
+    // Binary tree match finding, after zstd's "DUBT" (ZSTD_DUBT_findBestMatch).
+    //
+    // Every position gets two links, kept in `chain`: the positions sorted
+    // before and after it among earlier ones with the same hash, so a search
+    // walks down a tree ordered by content and meets the longest earlier
+    // matches in a few steps, where a hash chain has to try them one by one
+    // in order of distance. Positions are first added unsorted, as a hash
+    // chain (cheap: most are inside matches and never searched); a search
+    // sorts the unsorted ones it meets before using the tree.
+
+    fn tree_mask(&self) -> usize {
+        self.chain.len() / 2 - 1
+    }
+
+    /// Add positions below `end` unsorted: link 0 is the previous position
+    /// with the same hash, link 1 is the mark.
+    fn tree_update(&mut self, d: &[u8], end: usize) {
+        let (hl, mm) = (self.s.hash_log, self.s.min_match);
+        let mask = self.tree_mask();
+        while self.next_insert < end {
+            let i = self.next_insert;
+            if i + 8 > d.len() {
+                break;
+            }
+            let h = hash(d, i, hl, mm);
+            let slot = 2 * (i & mask);
+            self.chain[slot] = self.head[h];
+            self.chain[slot + 1] = UNSORTED;
+            self.head[h] = i as u32;
+            self.next_insert += 1;
+        }
+    }
+
+    /// Sort the unsorted position `cur` into the tree below the position
+    /// its link 0 names. Positions at or below `low` may have had their
+    /// links reused and are not descended into.
+    fn tree_sort(&mut self, d: &[u8], cur: usize, mut compares: u32, low: isize) {
+        let mask = self.tree_mask();
+        let bt = &mut self.chain;
+        let mut smaller = 2 * (cur & mask);
+        let mut larger = smaller + 1;
+        let mut cand = bt[smaller];
+        let (mut common_smaller, mut common_larger) = (0usize, 0usize);
+        let end = (cur + self.s.target).min(d.len());
+        while compares > 0 && cand != NONE {
+            let c = cand as usize;
+            let next = 2 * (c & mask);
+            let mut len = common_smaller.min(common_larger);
+            len += common(d, c + len, cur + len, end);
+            if cur + len == end {
+                // Long enough to count as equal: take its place in the tree.
+                if c as isize > low {
+                    bt[smaller] = bt[next];
+                    bt[larger] = bt[next + 1];
+                    return;
+                }
+                break;
+            }
+            if d[c + len] < d[cur + len] {
+                bt[smaller] = cand;
+                common_smaller = len;
+                if c as isize <= low {
+                    smaller = DROP;
+                    break;
+                }
+                smaller = next + 1;
+                cand = bt[smaller];
+            } else {
+                bt[larger] = cand;
+                common_larger = len;
+                if c as isize <= low {
+                    larger = DROP;
+                    break;
+                }
+                larger = next;
+                cand = bt[larger];
+            }
+            compares -= 1;
+        }
+        if smaller != DROP {
+            bt[smaller] = NONE;
+        }
+        if larger != DROP {
+            bt[larger] = NONE;
+        }
+    }
+
+    fn tree_find(&mut self, d: &[u8], i: usize, limit: usize) -> (usize, u32) {
+        if i < self.next_insert {
+            return (0, 0); // already added (not expected: searches move forward)
+        }
+        self.tree_update(d, i);
+        let mask = self.tree_mask();
+        let low = i as isize - mask as isize;
+        let h = hash(d, i, self.s.hash_log, self.s.min_match);
+        let mut compares = self.s.search_depth;
+
+        // Walk the unsorted positions at the head of the list, reversing
+        // their links so they can be sorted oldest first.
+        let mut candidates = compares;
+        let mut prev = NONE;
+        let mut cand = self.head[h];
+        while cand != NONE
+            && cand as isize > low
+            && self.chain[2 * (cand as usize & mask) + 1] == UNSORTED
+            && candidates > 1
+        {
+            let slot = 2 * (cand as usize & mask);
+            self.chain[slot + 1] = prev;
+            prev = cand;
+            cand = self.chain[slot];
+            candidates -= 1;
+        }
+        if cand != NONE && cand as isize > low && self.chain[2 * (cand as usize & mask) + 1] == UNSORTED {
+            // Too many to sort now: this one leaves the tree.
+            let slot = 2 * (cand as usize & mask);
+            self.chain[slot] = NONE;
+            self.chain[slot + 1] = NONE;
+        }
+        let mut m = prev;
+        while m != NONE {
+            let newer = self.chain[2 * (m as usize & mask) + 1];
+            self.tree_sort(d, m as usize, candidates, low);
+            m = newer;
+            candidates += 1;
+        }
+
+        // Search, adding `i` to the tree on the way down.
+        let bt = &mut self.chain;
+        let mut smaller = 2 * (i & mask);
+        let mut larger = smaller + 1;
+        let (mut common_smaller, mut common_larger) = (0usize, 0usize);
+        let mut cand = self.head[h];
+        self.head[h] = i as u32;
+        self.next_insert = i + 1;
+        let room = limit - i;
+        let mut best = (0usize, 0u32);
+        let end = (i + self.s.target).min(d.len());
+        while compares > 0 && cand != NONE {
+            let c = cand as usize;
+            let next = 2 * (c & mask);
+            let mut len = common_smaller.min(common_larger);
+            len += common(d, c + len, i + len, end);
+            let offset = (i - c) as u32;
+            if i + len == end {
+                // Long enough: measure it in full, and take its place in the tree.
+                let full = (len + common(d, c + len, i + len, limit.max(i + len))).min(room);
+                if full > best.0 || (full == best.0 && offset < best.1) {
+                    best = (full, offset);
+                }
+                if c as isize > low {
+                    bt[smaller] = bt[next];
+                    bt[larger] = bt[next + 1];
+                    smaller = DROP;
+                    larger = DROP;
+                }
+                break;
+            }
+            let usable = len.min(room);
+            if usable > best.0 || (usable == best.0 && offset < best.1) {
+                best = (usable, offset);
+            }
+            if d[c + len] < d[i + len] {
+                bt[smaller] = cand;
+                common_smaller = len;
+                if c as isize <= low {
+                    smaller = DROP;
+                    break;
+                }
+                smaller = next + 1;
+                cand = bt[smaller];
+            } else {
+                bt[larger] = cand;
+                common_larger = len;
+                if c as isize <= low {
+                    larger = DROP;
+                    break;
+                }
+                larger = next;
+                cand = bt[larger];
+            }
+            compares -= 1;
+        }
+        if smaller != DROP {
+            bt[smaller] = NONE;
+        }
+        if larger != DROP {
+            bt[larger] = NONE;
+        }
+        // Lengths in a tree are partly inferred from its order, which is only
+        // approximate past `target` bytes: measure the chosen match itself,
+        // so a wrong guess can cost compression but never correctness.
+        if best.0 == 0 {
+            return (0, 0);
+        }
+        let len = common(d, i - best.1 as usize, i, limit);
+        if len < self.s.min_match {
+            (0, 0)
+        } else {
+            (len, best.1)
         }
     }
 }
@@ -1017,7 +1263,7 @@ pub fn compress(data: &[u8], params: &Params) -> Vec<u8> {
         out.extend_from_slice(&[1, 0, 0]); // last, raw, size 0
         return out;
     }
-    let mut m = Matcher::new(params.level, data.len());
+    let mut m = Matcher::new(params.level, data);
     let mut p = Parser { reps: [1, 4, 8] };
     let mut rep = Repeat::default();
     let mut start = 0;
@@ -1093,5 +1339,39 @@ mod tests {
             .map(|i| (i.wrapping_mul(2654435761u32) >> 13) as u8 & if i % 3 == 0 { 0xFF } else { 0x3F })
             .collect();
         roundtrip(&all, 12);
+    }
+
+    /// The tree match finder (level 12 and up) on what strains it: matches
+    /// longer than its cutoff, near-copies, data past the tree's reach (so
+    /// old positions are compared but not descended into), and few-symbol
+    /// data, which goes to the hash chain.
+    #[test]
+    fn tree_roundtrips() {
+        let mut r = crate::testrand::Rng::new(12);
+        let unit: Vec<u8> = (0..300_000).map(|_| r.u64() as u8).collect();
+        let mut copies = unit.clone();
+        copies.extend_from_slice(&unit);
+        copies.extend_from_slice(&unit[..123_457]);
+        let mut noisy: Vec<u8> = unit[..1000].iter().cycle().take(3_000_000).copied().collect();
+        for _ in 0..30_000 {
+            let i = r.below(noisy.len() as u64) as usize;
+            noisy[i] = r.u64() as u8;
+        }
+        let dna: Vec<u8> = (0..500_000).map(|_| b"ACGT"[r.below(4) as usize]).collect();
+        assert!(few_symbols(&dna) && !few_symbols(&unit) && !few_symbols(&noisy));
+        let mut text = Vec::new();
+        let words: Vec<Vec<u8>> =
+            (0..3000).map(|_| (0..3 + r.below(7)).map(|_| b'a' + r.below(16) as u8).collect()).collect();
+        while text.len() < 2_500_000 {
+            text.extend_from_slice(&words[r.below(words.len() as u64) as usize]);
+            text.push(if r.below(12) == 0 { b'\n' } else { b' ' });
+        }
+        for data in [&copies, &noisy, &dna, &text, &vec![7u8; 400_000]] {
+            for level in [12, 13, 19] {
+                roundtrip(data, level);
+            }
+        }
+        // Long copies cost next to nothing.
+        assert!(roundtrip(&copies, 12) < unit.len() + 1000);
     }
 }

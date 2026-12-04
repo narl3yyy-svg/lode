@@ -774,3 +774,30 @@ fn corpus_covers_every_codec_and_filter() {
     assert_eq!(codecs, [0, 1, 2].into(), "{seen:?}");
     assert_eq!(filters, [0, 1, 2, 3].into(), "{seen:?}");
 }
+
+/// Found by the `repair` fuzzer. Both copies of the recovery data's shard
+/// hashes are damaged, and the same bit is flipped at the same place in two
+/// data shards of one stripe. With one parity shard per stripe the two flips
+/// cancel out in the parity check, so parity alone cannot see them. Repair
+/// must not call the archive repaired (or rebuild hashes from the damaged
+/// data); the archive's own record checksums show the damage.
+#[test]
+fn repair_does_not_trust_parity_alone() {
+    let original = fs::read(corpus().join("smallest.lode")).unwrap();
+    let mut d = original.clone();
+    for at in [0usize, 12288, 34272, 39982] {
+        d[at] ^= 1;
+    }
+    let dir = lode::tmp::tempdir().unwrap();
+    let path = dir.path().join("damaged.lode");
+    fs::write(&path, &d).unwrap();
+    let file = fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+    let rep = lode::recovery::check(&file, true).unwrap();
+    assert!(rep.metadata_damaged, "{rep:?}");
+    let claims_repaired = rep.fully_repairable() && rep.metadata_repaired;
+    let now = fs::read(&path).unwrap();
+    let t = lode::reader::latest_trailer(&fs::File::open(corpus().join("smallest.lode")).unwrap()).unwrap();
+    let p = t.protected_len as usize;
+    assert!(!claims_repaired || now[..p] == original[..p], "reported repaired, but the data differs: {rep:?}");
+    assert!(!rep.fully_repairable(), "damage parity cannot see must be reported: {rep:?}");
+}

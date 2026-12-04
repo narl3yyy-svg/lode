@@ -328,6 +328,19 @@ impl Ctx {
         let parent = self.parent(dirs)?;
         let fd = sys::openat(parent, name, O_FILE, 0o600).at(e.path_lossy())?;
         let file = File::from(fd);
+        if let Err(err) = self.fill_file(&file, e, archive, pf) {
+            // Leave no half-written file that could pass for the real one.
+            drop(file);
+            if let Ok(parent) = self.parent(dirs) {
+                let _ = sys::unlinkat(parent, name, false);
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Write the content and metadata of a file just created.
+    fn fill_file(&mut self, file: &File, e: &Entry, archive: &Archive, pf: &mut Prefetch) -> Result<()> {
         let mut off = 0u64;
         let mut missing = 0u64;
         let mut first_err: Option<String> = None;

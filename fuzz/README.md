@@ -15,6 +15,7 @@ cargo +nightly fuzz run filters     # x86/ARM64/delta filters, round trips
 cargo +nightly fuzz run ssh         # OpenSSH public and private key parsers
 cargo +nightly fuzz run rs          # Reed–Solomon: lose up to m shards, get the data back
 cargo +nightly fuzz run repair      # damage corpus archives, repair, compare byte for byte
+cargo +nightly fuzz run extract     # hostile entry lists extracted to disk: nothing outside changes
 ```
 
 Differential targets compare Lode's own cryptography with the RustCrypto crates

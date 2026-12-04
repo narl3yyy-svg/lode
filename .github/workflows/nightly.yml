@@ -62,6 +62,8 @@ jobs:
           # Recovery data
           - rs
           - repair
+          # Extraction of hostile entry lists to disk
+          - extract
           # Differential: Lode's cryptography against RustCrypto
           - crypto_aead
           - crypto_x25519

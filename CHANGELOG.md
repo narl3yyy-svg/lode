@@ -6,6 +6,60 @@ number, documented in [docs/FORMAT.md](docs/FORMAT.md).
 
 ## [Unreleased]
 
+### Performance
+- Compression is up to 2.4 times faster on data that compresses well (text, logs,
+  CSV, databases, source code, programs). On every kind of real data tested, the
+  archives come out the same size or slightly smaller. Lode's zstd encoder now
+  finds matches with a binary tree sorted by content, instead of trying up to 64
+  earlier positions one by one. A 1.1 GB text file now takes 38 s instead of 89 s.
+- Data made of very few distinct byte values, like DNA sequences or mostly empty
+  disk images, keeps the previous method, which is faster there.
+- Every match the tree reports is measured again against the data before it is
+  written, so the faster search cannot produce a wrong archive.
+- Archives stay in the same format and stay readable by 0.7.0 and earlier.
+
+  | MB/s (16 threads) | before | after | size |
+  |---|---|---|---|
+  | random-word text | 5.3 | 10.7 | −0.1 % |
+  | CSV log | 7.5 | 13.7 | −3.3 % |
+  | SQLite database | 7.9 | 10.7 | −1.7 % |
+  | shared libraries | 35.5 | 47.0 | −0.1 % |
+  | Rust source | 55.0 | 60.0 | −0.8 % |
+  | icon themes (tar) | 81.0 | 92.1 | −0.8 % |
+
+### Fixed
+- An archive whose first bytes were damaged could be refused or misread, even
+  though its recovery data could repair it.
+  - With one flipped byte at the start, `lode extract` and the desktop app said
+    "not a Lode archive". They now use the copy of the header that every archive
+    keeps near its end.
+  - With the first 512 bytes zeroed, the file was handed to libarchive, which took
+    it for an empty tar archive, and `lode extract` reported success with 0 files.
+    A file named `.lode` is now always read as Lode and gets an honest error.
+- `lode repair` could report a rare kind of damage as repaired when it was not.
+  This needed both copies of the recovery checksum table to be damaged, and the
+  same change at the same place in two data shards of one stripe. With one parity
+  shard per stripe (small archives, or a low recovery setting), such changes cancel
+  out in the parity check. Repair then rebuilt the checksums from the damaged data,
+  which made the damage permanent and hidden. Data that only parity can vouch for
+  is now trusted only if the archive's own record checksums agree; otherwise it is
+  reported as unrecoverable and left as it was. Found by the `repair` fuzz target.
+- When damage stops `lode extract` partway through a file, the half-written file
+  is removed instead of being left behind looking like the real one.
+- Errors caused by damage now point to `lode verify`, `lode repair` and
+  `lode salvage`.
+
+### Testing
+- A new fuzz target, `extract`, writes hostile file lists to disk, the kind a
+  crafted archive could contain. It tries `..` and absolute paths, symlinks that
+  point outside the destination with files, folders and links written through
+  them, hard links to files outside, and names reused with a different kind. Each
+  list is extracted twice under every overwrite policy, and the target checks that
+  nothing outside the destination was created, changed or removed. It runs every
+  night with the other targets.
+- A new test runs the same tricks on every build, including the hard-link and
+  replaced-link cases.
+
 ## [0.7.0] - 2026-12-02
 
 ### Security

@@ -603,6 +603,217 @@ fn extraction_never_follows_symlinks_out_of_destination() {
     assert!(!outside.join("pwned").exists(), "extraction escaped through a symlink");
 }
 
+/// A crafted catalog can name any entries. Links that point outside the
+/// destination, followed by entries written "through" them, hard links to
+/// files outside, and replacing such links, all twice and under every
+/// overwrite policy, must leave everything outside the destination as it was.
+#[test]
+fn hostile_entry_lists_cannot_escape() {
+    use lode::catalog::{Entry, Kind, Segment};
+    let e = env();
+    let arc = e.root.join("any.lode");
+    make(&arc, std::slice::from_ref(&e.src), &opts());
+    let a = Arc::new(Archive::open(&arc, &[]).unwrap());
+
+    let outside = e.root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("canary"), b"must not change").unwrap();
+    fs::set_permissions(outside.join("canary"), fs::Permissions::from_mode(0o600)).unwrap();
+    let out = outside.as_os_str().as_encoded_bytes().to_vec();
+    let canary = [&out[..], b"/canary"].concat();
+
+    let entry = |path: &[u8], kind: Kind, target: &[u8]| Entry {
+        path: path.to_vec(),
+        kind: Some(kind),
+        mode: 0o7777,
+        link_target: target.to_vec(),
+        ..Default::default()
+    };
+    let file = |path: &[u8]| {
+        let mut f = entry(path, Kind::File, b"");
+        f.mode = 0o4777; // setuid: must not land on a file outside
+        f.segments = vec![Segment::Hole(1000)];
+        f.size = 1000;
+        f
+    };
+    let lists: Vec<Vec<Entry>> = vec![
+        // Through an absolute symlink to a directory outside.
+        vec![
+            entry(b"pivot", Kind::Symlink, &out),
+            file(b"pivot/new"),
+            file(b"pivot/canary"),
+            entry(b"pivot/dir", Kind::Dir, b""),
+            entry(b"pivot/sub/deeper", Kind::Dir, b""),
+            entry(b"pivot/fifo", Kind::Fifo, b""),
+            entry(b"pivot/link", Kind::Symlink, b"x"),
+            entry(b"pivot/hard", Kind::Hardlink, b"pivot/canary"),
+        ],
+        // Through relative symlinks climbing out, nested.
+        vec![
+            entry(b"up", Kind::Symlink, b".."),
+            entry(b"a", Kind::Dir, b""),
+            entry(b"a/up2", Kind::Symlink, b"../../outside"),
+            file(b"up/outside/new"),
+            file(b"a/up2/canary"),
+            entry(b"a/up2/hard", Kind::Hardlink, b"a/up2/canary"),
+        ],
+        // A symlink to the file itself, then the file written over it.
+        vec![entry(b"c", Kind::Symlink, &canary), file(b"c"), entry(b"c", Kind::Dir, b""), file(b"c")],
+        // A hard link to a file reached through a link, then written to.
+        vec![entry(b"p", Kind::Symlink, &out), file(b"p/canary"), entry(b"h", Kind::Hardlink, b"p/canary"), file(b"h")],
+        // A hard link whose target file was replaced by a link to the file outside.
+        vec![file(b"t"), entry(b"t", Kind::Symlink, &canary), entry(b"h", Kind::Hardlink, b"t"), file(b"h")],
+        // A directory replaced by a link while entries still go below it.
+        vec![
+            entry(b"d", Kind::Dir, b""),
+            entry(b"d", Kind::Symlink, &out),
+            file(b"d/canary"),
+            entry(b"d/x", Kind::Dir, b""),
+        ],
+    ];
+    let snapshot = || {
+        let mut s: Vec<(PathBuf, u32, u64, Vec<u8>)> = Vec::new();
+        for ent in fs::read_dir(&outside).unwrap().flatten() {
+            let m = fs::symlink_metadata(ent.path()).unwrap();
+            let content = if m.is_file() { fs::read(ent.path()).unwrap() } else { Vec::new() };
+            s.push((ent.path(), m.mode(), m.nlink(), content));
+        }
+        s.sort();
+        s
+    };
+    let before = snapshot();
+    for (n, list) in lists.iter().enumerate() {
+        for policy in [Overwrite::Never, Overwrite::Skip, Overwrite::Replace] {
+            let dest = e.root.join(format!("dest{n}-{policy:?}"));
+            for keep_going in [false, true] {
+                let mut xo = ExtractOptions::new();
+                xo.overwrite = policy;
+                xo.keep_going = keep_going;
+                let _ = extract(&a, list, list, &dest, &xo);
+                assert_eq!(snapshot(), before, "list {n}, {policy:?}: something outside the destination changed");
+            }
+        }
+    }
+    // Paths that leave the destination by themselves refuse the whole list.
+    for bad in [&b"../x"[..], b"/abs", b"a/../../x", b"a//b", b"./a", b"a/", b"a\0b", &canary[..]] {
+        let dest = e.root.join("dest-bad");
+        let r = extract(&a, &[file(bad)], &[file(bad)], &dest, &ExtractOptions::new());
+        assert!(matches!(r, Err(lode::Error::UnsafePath(_))), "{:?}: {r:?}", String::from_utf8_lossy(bad));
+    }
+    assert_eq!(snapshot(), before);
+}
+
+/// Damage to the first bytes of an archive. The file must still be recognised
+/// as Lode (through the header copy the trailer names), never be taken for
+/// another format, and a failed extraction must leave no half-written file.
+#[test]
+fn damaged_start_is_still_lode() {
+    let e = env();
+    let arc = e.root.join("start.lode");
+    let mut o = opts();
+    o.recovery_ppm = 30_000;
+    make(&arc, std::slice::from_ref(&e.src), &o);
+    let original = fs::read(&arc).unwrap();
+
+    // One flipped byte in the magic: everything is still readable.
+    let mut d = original.clone();
+    d[0] ^= 0x41;
+    fs::write(&arc, &d).unwrap();
+    lode::reader::probe(&arc).expect("a flipped magic byte must not hide the archive");
+    let out = e.root.join("out-flip");
+    extract_all(&arc, &[], &out);
+    assert_same_tree(&e.src, &out.join("tree"));
+
+    // The first 512 bytes zeroed (an empty tar archive, to libarchive).
+    let mut d = original.clone();
+    d[..512].fill(0);
+    fs::write(&arc, &d).unwrap();
+    lode::reader::probe(&arc).expect("a zeroed start must not hide the archive");
+    assert!(lode::foreign::named_lode(&arc));
+    let a = Arc::new(Archive::open(&arc, &[]).unwrap());
+    let out = e.root.join("out-zero");
+    // Listing may fail too, depending on which record the damage hit.
+    let all = a.view(None).unwrap_or_default();
+    if extract(&a, &all, &all, &out, &ExtractOptions::new()).is_err() {
+        // Whatever was written before the error is complete and correct.
+        let got = snapshot(&out.join("tree"));
+        let want = snapshot(&e.src);
+        for (k, v) in &got {
+            assert_eq!(Some(v), want.get(k), "{} is left half-written", String::from_utf8_lossy(k));
+        }
+    }
+    // Repair restores it.
+    let f = fs::File::options().read(true).write(true).open(&arc).unwrap();
+    assert!(lode::recovery::check(&f, true).unwrap().fully_repairable());
+    drop(f);
+    let out = e.root.join("out-repaired");
+    extract_all(&arc, &[], &out);
+    assert_same_tree(&e.src, &out.join("tree"));
+
+    // A file with no Lode trailer either is not Lode.
+    let other = e.root.join("zeros.bin");
+    fs::write(&other, vec![0u8; 100_000]).unwrap();
+    assert!(matches!(lode::reader::probe(&other), Err(lode::Error::NotAnArchive)));
+    assert!(!lode::foreign::named_lode(&other));
+}
+
+/// The keyless walk of the protected region accepts every intact archive:
+/// all golden corpus files, appended generations, compacted, encrypted and
+/// streamed archives; and refuses one flipped bit anywhere in it.
+#[test]
+fn protected_region_walk_accepts_every_layout() {
+    use lode::recovery::protected_region_intact;
+    let protected = |p: &Path| {
+        let f = fs::File::open(p).unwrap();
+        let t = lode::reader::latest_trailer(&f).unwrap();
+        (f, t.protected_len)
+    };
+    let mut files: Vec<PathBuf> = fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "lode"))
+        .collect();
+    assert!(files.len() >= 8);
+
+    let e = env();
+    let arc = e.root.join("gens.lode");
+    make(&arc, std::slice::from_ref(&e.src), &opts());
+    let extra = e.root.join("extra.txt");
+    fs::write(&extra, text(50_000, 9)).unwrap();
+    append(&arc, &[extra], &opts(), &[], false).unwrap();
+    files.push(arc.clone());
+    let compacted = e.root.join("compacted.lode");
+    fs::copy(&arc, &compacted).unwrap();
+    lode::prune::compact(&compacted, &[], &opts()).unwrap();
+    files.push(compacted);
+    let enc = e.root.join("enc.lode");
+    let mut o = opts();
+    o.passwords.push(Zeroizing::new(b"pw".to_vec()));
+    make(&enc, std::slice::from_ref(&e.src), &o);
+    files.push(enc);
+    let stream = e.root.join("stream.lode");
+    let f = fs::File::create(&stream).unwrap();
+    create(Output::Writer, Some(Box::new(f)), std::slice::from_ref(&e.src), &opts()).unwrap();
+    files.push(stream);
+
+    for p in &files {
+        let (f, len) = protected(p);
+        assert!(protected_region_intact(&f, len), "{} rejected", p.display());
+    }
+    // One flipped bit anywhere in the region is caught.
+    let mut d = fs::read(&arc).unwrap();
+    let (_, len) = protected(&arc);
+    let damaged = e.root.join("flipped.lode");
+    for at in [0, 100, len as usize / 3, len as usize / 2, len as usize - 200, len as usize - 1] {
+        d[at] ^= 0x10;
+        fs::write(&damaged, &d).unwrap();
+        let f = fs::File::open(&damaged).unwrap();
+        assert!(!protected_region_intact(&f, len), "a flipped bit at {at} went unnoticed");
+        d[at] ^= 0x10;
+    }
+}
+
 #[test]
 fn existing_files_policy() {
     let e = env();
