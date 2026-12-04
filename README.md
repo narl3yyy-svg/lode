@@ -190,8 +190,8 @@ Each [release](https://github.com/narl3yyy-svg/lode/releases) has
 needs. Unpack it and run the installer as above:
 
 ```bash
-unzip lode-0.7.0-source.zip
-cd lode-0.7.0-source
+unzip lode-0.7.1-source.zip
+cd lode-0.7.1-source
 ./install.sh
 ```
 
@@ -454,7 +454,7 @@ that its source alone is enough:
 
 ## Status and versioning
 
-Lode is at **0.7.0**. Version 0.2 added the desktop app; 0.3 opens other archive formats; 0.4
+Lode is at **0.7.1**. Version 0.2 added the desktop app; 0.3 opens other archive formats; 0.4
 locks archives with SSH keys; 0.5 removed every third-party dependency from the library and the
 command line; 0.6 has one compression setting instead of three; 0.7 removes old versions, changes
 passwords and keys after the fact, signs archives, and uses far less memory. The on-disk format is

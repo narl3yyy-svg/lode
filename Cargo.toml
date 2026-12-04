@@ -4,7 +4,7 @@ members = ["crates/lode-core", "crates/lode-cli", "crates/lode-gui"]
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.7.0"
+version = "0.7.1"
 edition = "2021"
 rust-version = "1.85"
 license = "GPL-3.0-or-later"
@@ -19,7 +19,7 @@ categories = ["compression", "command-line-utilities", "cryptography", "filesyst
 # packages are published as lode-archive and lode-archive-cli (the names lode,
 # lode-core and lode-cli belong to other projects); the library is still
 # imported as `lode` and the command is still `lode`.
-lode-archive = { path = "crates/lode-core", version = "0.7.0" }
+lode-archive = { path = "crates/lode-core", version = "0.7.1" }
 
 [profile.release]
 lto = "thin"

@@ -6,6 +6,8 @@ number, documented in [docs/FORMAT.md](docs/FORMAT.md).
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-03
+
 ### Performance
 - Compression is up to 2.4 times faster on data that compresses well (text, logs,
   CSV, databases, source code, programs). On every kind of real data tested, the

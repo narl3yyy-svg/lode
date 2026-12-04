@@ -1497,18 +1497,18 @@ dependencies = [
 
 [[package]]
 name = "lode-archive"
-version = "0.7.0"
+version = "0.7.1"
 
 [[package]]
 name = "lode-archive-cli"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "lode-archive",
 ]
 
 [[package]]
 name = "lode-gui"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "eframe",
  "egui",
